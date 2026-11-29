@@ -46,6 +46,41 @@ const BTN = ['left', 'middle', 'right'];
 c.onmousemove = (e) => send({ t: 'move', ...pt(e) });
 c.onmousedown = (e) => { c.focus(); send({ t: 'down', ...pt(e), b: BTN[e.button], c: e.detail }); };
 c.onmouseup = (e) => send({ t: 'up', ...pt(e), b: BTN[e.button], c: e.detail });
+
+// touch (phones, tablets): tap clicks, one-finger drag scrolls, two quick taps double-click
+let touch = null, lastTap = 0;
+c.addEventListener('touchstart', (e) => {
+  e.preventDefault(); // no synthesized mouse events, no page zoom
+  const t = e.changedTouches[0]; touch = { x: t.clientX, y: t.clientY, lx: t.clientX, ly: t.clientY, moved: false };
+}, { passive: false });
+c.addEventListener('touchmove', (e) => {
+  e.preventDefault(); if (!touch) return;
+  const t = e.changedTouches[0], r = c.getBoundingClientRect(), k = c.width / r.width;
+  if (!touch.moved && Math.hypot(t.clientX - touch.x, t.clientY - touch.y) < 8) return;
+  touch.moved = true;
+  send({ t: 'wheel', dx: (touch.lx - t.clientX) * k, dy: (touch.ly - t.clientY) * k });
+  touch.lx = t.clientX; touch.ly = t.clientY;
+}, { passive: false });
+c.addEventListener('touchend', (e) => {
+  e.preventDefault(); if (!touch || touch.moved) { touch = null; return; }
+  const p = pt(e.changedTouches[0]), n = Date.now() - lastTap < 350 ? 2 : 1; lastTap = Date.now(); touch = null;
+  send({ t: 'move', ...p }); send({ t: 'down', ...p, b: 'left', c: n }); send({ t: 'up', ...p, b: 'left', c: n });
+}, { passive: false });
+
+// on-screen keyboard: touch devices can't type into a canvas, so a hidden field takes the input
+const kb = $('kb'), kbin = $('kbin');
+if (matchMedia('(pointer: coarse)').matches) kb.hidden = false;
+kb.onclick = () => { kbin.value = ''; kbin.focus(); };
+kbin.addEventListener('input', (e) => {
+  if (e.inputType === 'deleteContentBackward') send({ t: 'key', d: 1, k: 'Backspace' }), send({ t: 'key', d: 0, k: 'Backspace' });
+  else if (e.data) send({ t: 'text', s: e.data });
+  kbin.value = ' '; // keep one char so Backspace still fires an input event
+});
+kbin.addEventListener('keydown', (e) => {
+  if (['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+    e.preventDefault(); send({ t: 'key', d: 1, k: e.key }); send({ t: 'key', d: 0, k: e.key });
+  }
+});
 c.oncontextmenu = (e) => e.preventDefault();
 c.addEventListener('wheel', (e) => { e.preventDefault(); send({ t: 'wheel', dx: e.deltaX, dy: e.deltaY }); }, { passive: false });
 
