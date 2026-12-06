@@ -2,6 +2,8 @@ import http from 'node:http';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import net from 'node:net';
+import tls from 'node:tls';
+import https from 'node:https';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
@@ -29,10 +31,15 @@ const VNCS = (process.env.RB_VNC || '').split(',').map((s) => s.trim()).filter(B
   return { name: name.trim(), host: addr.slice(0, c), port: +addr.slice(c + 1) };
 });
 const VNC = VNCS.length > 0;
-// Extra toolbar links, "Label=https://url,Label2=https://url" (optional). They open in the viewer's own browser.
+// Web apps on private addresses (optional), served under /apps/<name>/ behind this login:
+// "Name=http(s)://host:port[,Name=…]", e.g. "Mini=https://10.147.20.79:8443". The app must use relative URLs.
 const esc = (t) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-const LINKS = (process.env.RB_LINKS || '').split(',').map((l) => l.split(/=(.*)/s)).filter(([n, u]) => n && /^https?:\/\//.test(u || ''))
-  .map(([n, u]) => `<a href="${esc(u.trim())}" target="_blank" rel="noopener">${esc(n.trim())}</a>`).join('\n  ');
+const APPS = new Map((process.env.RB_APPS || '').split(',').map((s) => s.trim()).filter(Boolean).map((s) => {
+  const [name, u] = s.split(/=(.*)/s); let url; try { url = new URL(u); } catch {}
+  if (!name?.trim() || !url || !/^https?:$/.test(url.protocol)) { console.error('RB_APPS entries must be Name=http(s)://host:port'); process.exit(1); }
+  return [name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), { name: name.trim(), url }];
+}));
+const LINKS = [...APPS].map(([slug, a]) => `<a href="/apps/${slug}/" target="_blank" rel="noopener">${esc(a.name)}</a>`).join('\n  ');
 if (PASSWORD.length < 12 || !/^[A-Z2-7]{16,}$/i.test(TOTP)) { console.error('RB_PASSWORD (12+ chars) and RB_TOTP_SECRET (base32, 16+ chars) are required'); process.exit(1); }
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest();
@@ -61,6 +68,20 @@ const authed = (req) => {
   return !!t && (sessions.get(t) ?? 0) > Date.now();
 };
 
+function appFor(reqUrl) {
+  const m = /^\/apps\/([a-z0-9-]+)(\/.*)?$/s.exec(reqUrl), a = m && APPS.get(m[1]);
+  return a && { ...a, slug: m[1], rest: m[2] || '' };
+}
+// What the app gets: its own host, and every cookie except this login's
+function upHeaders(req, u) {
+  const h = { ...req.headers, host: u.host };
+  const c = (h.cookie || '').split(/; */).filter((x) => x && !x.startsWith('rb=')).join('; ');
+  if (c) h.cookie = c; else delete h.cookie;
+  delete h['x-real-ip']; delete h['x-forwarded-proto'];
+  return h;
+}
+const cookiePath = (c, slug) => /;\s*path=/i.test(c) ? c.replace(/;\s*path=[^;]*/i, `; Path=/apps/${slug}/`) : `${c}; Path=/apps/${slug}/`;
+
 const server = http.createServer(async (req, res) => {
   const send = (code, body, type = 'text/html; charset=utf-8', extra = {}) => { res.writeHead(code, { ...HEAD, 'content-type': type, ...extra }); res.end(body); };
   const url = new URL(req.url, 'http://x').pathname;
@@ -79,6 +100,20 @@ const server = http.createServer(async (req, res) => {
     sessions.set(token, now + 7 * 864e5);
     const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
     return send(303, '', 'text/plain', { location: '/', 'set-cookie': `rb=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800${secure}` });
+  }
+  if (url.startsWith('/apps/')) {
+    const app = appFor(req.url);
+    if (!app || !authed(req)) return send(app ? 401 : 404, app ? 'unauthorized' : 'not found', 'text/plain');
+    if (!app.rest) return send(301, '', 'text/plain', { location: `/apps/${app.slug}/` });
+    const { url: u } = app, secure = u.protocol === 'https:';
+    // shortcut: an https app's certificate is not checked (self-signed apps); the path is a private network such as ZeroTier, pin the cert if that changes
+    const up = (secure ? https : http).request({ host: u.hostname, port: u.port || (secure ? 443 : 80), method: req.method, path: app.rest, headers: upHeaders(req, u), rejectUnauthorized: false }, (r) => {
+      const h = { ...r.headers, 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY' };
+      if (h['set-cookie']) h['set-cookie'] = h['set-cookie'].map((c) => cookiePath(c, app.slug));
+      res.writeHead(r.statusCode, h); r.pipe(res);
+    });
+    up.on('error', () => send(502, `${app.name} is not reachable`, 'text/plain'));
+    return req.pipe(up);
   }
   if (url.startsWith('/api/scripts')) {
     if (!authed(req)) return send(401, 'unauthorized', 'text/plain');
@@ -223,6 +258,20 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20, perMessag
 server.on('upgrade', (req, sock, head) => {
   const o = req.headers.origin;
   const p = new URL(req.url, 'http://x').pathname;
+  if (p.startsWith('/apps/')) { // raw byte pipe to the app's own WebSocket, after this login and an Origin check
+    const app = appFor(req.url);
+    if (!app?.rest || !authed(req) || (o && new URL(o).host !== req.headers.host)) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
+    const u = app.url, secure = u.protocol === 'https:', port = +(u.port || (secure ? 443 : 80));
+    const up = secure ? tls.connect({ host: u.hostname, port, servername: net.isIP(u.hostname) ? '' : u.hostname, rejectUnauthorized: false }) : net.connect(port, u.hostname);
+    up.once(secure ? 'secureConnect' : 'connect', () => {
+      up.setNoDelay(true); sock.setNoDelay(true);
+      up.write(`GET ${app.rest} HTTP/1.1\r\n` + Object.entries(upHeaders(req, u)).map(([k, v]) => `${k}: ${v}\r\n`).join('') + '\r\n');
+      if (head.length) up.write(head);
+      sock.pipe(up).pipe(sock);
+    });
+    up.on('error', () => sock.destroy()); sock.on('error', () => up.destroy()); up.on('close', () => sock.destroy()); sock.on('close', () => up.destroy());
+    return;
+  }
   if (!(p === '/ws' || (p === '/vnc' && VNC)) || !authed(req) || (o && new URL(o).host !== req.headers.host)) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
   const target = VNCS[+(new URL(req.url, 'http://x').searchParams.get('m') || 0)] ?? VNCS[0];
   wss.handleUpgrade(req, sock, head, p === '/vnc' ? (ws) => onVnc(ws, target) : onConnect);

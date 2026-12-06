@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { normUrl } from './url.js';
 import { totp } from './totp.js';
 import { toRegex, build } from './userscripts.js';
@@ -35,8 +35,15 @@ test('normUrl allows http(s)/hosts/search and blocks other schemes', () => {
 
 test('auth gates everything that matters', async (t) => {
   const sock = path.join(os.tmpdir(), `rb-test-${process.pid}.sock`);
+  // a stand-in app behind /apps/: echoes what it receives, sets a cookie, and echoes on a WebSocket
+  const app = http.createServer((q, r) => {
+    let b = ''; q.on('data', (c) => (b += c)).on('end', () => { r.writeHead(200, { 'set-cookie': 's=1; Path=/; HttpOnly' }); r.end(JSON.stringify({ url: q.url, method: q.method, cookie: q.headers.cookie || '', host: q.headers.host, body: b })); });
+  });
+  new WebSocketServer({ server: app }).on('connection', (w, q) => w.on('message', (d) => w.send(q.url + ':' + d)));
+  await new Promise((r) => app.listen(0, '127.0.0.1', r)); t.after(() => app.close());
+  const appPort = app.address().port;
   const scriptsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-scripts-'));
-  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir, RB_LINKS: 'Mini=https://10.0.0.5:8443/?a=1&b=2,<b>x</b>=https://e.example,Bad=javascript:alert(1)' } });
+  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir, RB_APPS: `My <App>=http://127.0.0.1:${appPort}` } });
   t.after(() => p.kill());
   const req = (method, url, { body, cookie } = {}) => new Promise((resolve, reject) => {
     const r = http.request({ socketPath: sock, method, path: url, headers: { ...(cookie && { cookie }), ...(body && { 'content-type': 'application/x-www-form-urlencoded' }) } }, (res) => { let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => resolve({ res, d })); });
@@ -54,10 +61,20 @@ test('auth gates everything that matters', async (t) => {
   const cookie = ok.res.headers['set-cookie'][0].split(';')[0];
   assert.equal((await req('GET', '/app.js', { cookie })).res.statusCode, 200);
   assert.match((await req('GET', '/', { cookie })).d, /id="screen"/);
-  const home = (await req('GET', '/', { cookie })).d;
-  assert.match(home, /<a href="https:\/\/10\.0\.0\.5:8443\/\?a=1&#38;b=2" target="_blank" rel="noopener">Mini<\/a>/, 'toolbar link');
-  assert.match(home, />&#60;b&#62;x&#60;\/b&#62;<\/a>/, 'link names are escaped');
-  assert.doesNotMatch(home, /javascript:/, 'only http(s) links');
+  assert.match((await req('GET', '/', { cookie })).d, /<a href="\/apps\/my-app\/" target="_blank" rel="noopener">My &#60;App&#62;<\/a>/, 'toolbar link, name escaped');
+  assert.equal((await req('GET', '/apps/my-app/x')).res.statusCode, 401, 'apps need the login');
+  assert.equal((await req('GET', '/apps/nope/', { cookie })).res.statusCode, 404);
+  assert.equal((await req('GET', '/apps/my-app', { cookie })).res.headers.location, '/apps/my-app/');
+  const got = await req('GET', '/apps/my-app/api/x?y=1', { cookie: cookie + '; s=abc' });
+  const seen = JSON.parse(got.d);
+  assert.equal(seen.url, '/api/x?y=1'); assert.equal(seen.cookie, 's=abc', 'the app never sees this login'); assert.equal(seen.host, `127.0.0.1:${appPort}`);
+  assert.equal(got.res.headers['set-cookie'][0], 's=1; Path=/apps/my-app/; HttpOnly', 'app cookie scoped to its path');
+  const posted = await new Promise((resolve) => { const r = http.request({ socketPath: sock, method: 'PUT', path: '/apps/my-app/up', headers: { cookie } }, (res) => { let d = ''; res.on('data', (c) => (d += c)).on('end', () => resolve(JSON.parse(d))); }); r.end('x'.repeat(5000)); });
+  assert.equal(posted.method + posted.body.length, 'PUT5000', 'uploads pass through');
+  const echo = await new Promise((resolve) => { const w = new WebSocket(`ws+unix://${sock}:/apps/my-app/audio?q=1`, { headers: { cookie } }); w.on('open', () => w.send('hi')); w.on('message', (d) => { resolve(String(d)); w.close(); }); w.on('error', (e) => resolve('error ' + e.message)); });
+  assert.equal(echo, '/audio?q=1:hi', 'WebSocket passes through');
+  const wsDenied = (headers) => new Promise((resolve) => { const w = new WebSocket(`ws+unix://${sock}:/apps/my-app/audio`, { headers }); w.on('open', () => resolve(false)); w.on('error', () => resolve(true)); });
+  assert.ok(await wsDenied({}), 'app ws without login'); assert.ok(await wsDenied({ cookie, origin: 'http://evil.example' }), 'app ws cross-origin');
   assert.equal((await req('GET', '/api/scripts')).res.statusCode, 401);
   const put = (name, body, type = 'application/json') => new Promise((resolve) => { const r = http.request({ socketPath: sock, method: 'PUT', path: '/api/scripts/' + name, headers: { cookie, 'content-type': type } }, (res) => { res.resume(); resolve(res.statusCode); }); r.end(body); });
   assert.equal(await put('a.user.js', JSON.stringify({ code: '// @match https://a.com/*' }), 'text/plain'), 415);
