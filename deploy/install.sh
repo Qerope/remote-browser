@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Run as root from a checkout of this repo on Ubuntu 22.04+. Idempotent: safe to re-run to update.
-# Usage: sudo [DOMAIN=rb.example.com] [VNC=10.147.20.2:5900] ./deploy/install.sh [login-user-to-grant-socket-access]
+# Usage: sudo [DOMAIN=rb.example.com] [VNC=10.147.20.2:5900] [LINKS='Name=https://host:port'] ./deploy/install.sh [login-user-to-grant-socket-access]
 # PROXY=host:port sends all browser traffic through a SOCKS5 exit (see tools/mac-exit). No direct fallback: if the exit is down the browser has no internet, so your IP never flips mid-session.
 # DOMAIN sets up nginx + a Let's Encrypt cert. VNC enables the /vnc.html viewer for that host:port.
+# LINKS adds toolbar links (comma-separated Name=URL) that open in the viewer's own browser.
 set -euo pipefail
 ME=${1:-${SUDO_USER:-}}
 SRC=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,6 +25,7 @@ fi
 touch /etc/remote-browser.env; chmod 600 /etc/remote-browser.env
 grep -q '^RB_TOTP_SECRET=' /etc/remote-browser.env || echo "RB_TOTP_SECRET=$(head -c20 /dev/urandom | base32 | tr -d =)" >> /etc/remote-browser.env
 [ -n "${VNC:-}" ] && { sed -i '/^RB_VNC=/d' /etc/remote-browser.env; echo "RB_VNC=$VNC" >> /etc/remote-browser.env; }
+[ -n "${LINKS:-}" ] && { sed -i '/^RB_LINKS=/d' /etc/remote-browser.env; echo "RB_LINKS=$LINKS" >> /etc/remote-browser.env; }
 [ -n "${PROXY:-}" ] && { sed -i '/^RB_PROXY=/d' /etc/remote-browser.env; echo "RB_PROXY=$PROXY" >> /etc/remote-browser.env; }
 ALLOW_IPS=$(grep -E '^RB_(VNC|PROXY)=' /etc/remote-browser.env | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -u | sed 's#$#/32#' | tr '\n' ' ' || true)
 

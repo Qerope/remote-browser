@@ -29,6 +29,10 @@ const VNCS = (process.env.RB_VNC || '').split(',').map((s) => s.trim()).filter(B
   return { name: name.trim(), host: addr.slice(0, c), port: +addr.slice(c + 1) };
 });
 const VNC = VNCS.length > 0;
+// Extra toolbar links, "Label=https://url,Label2=https://url" (optional). They open in the viewer's own browser.
+const esc = (t) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const LINKS = (process.env.RB_LINKS || '').split(',').map((l) => l.split(/=(.*)/s)).filter(([n, u]) => n && /^https?:\/\//.test(u || ''))
+  .map(([n, u]) => `<a href="${esc(u.trim())}" target="_blank" rel="noopener">${esc(n.trim())}</a>`).join('\n  ');
 if (PASSWORD.length < 12 || !/^[A-Z2-7]{16,}$/i.test(TOTP)) { console.error('RB_PASSWORD (12+ chars) and RB_TOTP_SECRET (base32, 16+ chars) are required'); process.exit(1); }
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest();
@@ -94,7 +98,7 @@ const server = http.createServer(async (req, res) => {
     return send(204, '', 'text/plain');
   }
   if (req.method !== 'GET') return send(405, '');
-  if (url === '/') return authed(req) ? send(200, pub('index.html')) : send(200, pub('login.html'));
+  if (url === '/') return authed(req) ? send(200, pub('index.html').toString().replace('<!--links-->', LINKS)) : send(200, pub('login.html'));
   if (url.startsWith('/novnc/')) { // noVNC library files only
     const f = path.join(NOVNC, url.slice(7));
     if (!authed(req) || !/^(core|vendor)\//.test(path.relative(NOVNC, f)) || !f.endsWith('.js') || !fs.existsSync(f)) return send(404, 'not found', 'text/plain');

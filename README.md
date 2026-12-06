@@ -27,6 +27,8 @@ Options (environment variables for the installer):
 - `DOMAIN=rb.example.com`: nginx vhost + Let's Encrypt certificate. DNS must already point at the host. Re-running is safe.
 - `VNC=10.147.20.2:5900`: adds a **Mac** button that opens a noVNC viewer to that host (for example a Mac over ZeroTier). Several Macs: `VNC='Studio=10.147.20.2:5900,Laptop=10.147.20.98:5900'` (the viewer gets a picker). The service is allowed to reach only those IPs inside the private ranges. macOS Screen Sharing asks for your Mac username and password.
 
+- `LINKS='Desktop=https://10.147.20.5:8443'`: extra toolbar links, comma-separated `Name=URL`. They open in your own browser, not the remote one, so the address must be reachable from the device you're on (for example over ZeroTier).
+
 Without a domain, connect through a tunnel:
 
 ```sh

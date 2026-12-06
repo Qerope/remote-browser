@@ -36,7 +36,7 @@ test('normUrl allows http(s)/hosts/search and blocks other schemes', () => {
 test('auth gates everything that matters', async (t) => {
   const sock = path.join(os.tmpdir(), `rb-test-${process.pid}.sock`);
   const scriptsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-scripts-'));
-  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir } });
+  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir, RB_LINKS: 'Mini=https://10.0.0.5:8443/?a=1&b=2,<b>x</b>=https://e.example,Bad=javascript:alert(1)' } });
   t.after(() => p.kill());
   const req = (method, url, { body, cookie } = {}) => new Promise((resolve, reject) => {
     const r = http.request({ socketPath: sock, method, path: url, headers: { ...(cookie && { cookie }), ...(body && { 'content-type': 'application/x-www-form-urlencoded' }) } }, (res) => { let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => resolve({ res, d })); });
@@ -54,6 +54,10 @@ test('auth gates everything that matters', async (t) => {
   const cookie = ok.res.headers['set-cookie'][0].split(';')[0];
   assert.equal((await req('GET', '/app.js', { cookie })).res.statusCode, 200);
   assert.match((await req('GET', '/', { cookie })).d, /id="screen"/);
+  const home = (await req('GET', '/', { cookie })).d;
+  assert.match(home, /<a href="https:\/\/10\.0\.0\.5:8443\/\?a=1&#38;b=2" target="_blank" rel="noopener">Mini<\/a>/, 'toolbar link');
+  assert.match(home, />&#60;b&#62;x&#60;\/b&#62;<\/a>/, 'link names are escaped');
+  assert.doesNotMatch(home, /javascript:/, 'only http(s) links');
   assert.equal((await req('GET', '/api/scripts')).res.statusCode, 401);
   const put = (name, body, type = 'application/json') => new Promise((resolve) => { const r = http.request({ socketPath: sock, method: 'PUT', path: '/api/scripts/' + name, headers: { cookie, 'content-type': type } }, (res) => { res.resume(); resolve(res.statusCode); }); r.end(body); });
   assert.equal(await put('a.user.js', JSON.stringify({ code: '// @match https://a.com/*' }), 'text/plain'), 415);
