@@ -27,7 +27,7 @@ Options (environment variables for the installer):
 - `DOMAIN=rb.example.com`: nginx vhost + Let's Encrypt certificate. DNS must already point at the host. Re-running is safe.
 - `VNC=10.147.20.2:5900`: adds a **Mac** button that opens a noVNC viewer to that host (for example a Mac over ZeroTier). Several Macs: `VNC='Studio=10.147.20.2:5900,Laptop=10.147.20.98:5900'` (the viewer gets a picker). The service is allowed to reach only those IPs inside the private ranges. macOS Screen Sharing asks for your Mac username and password.
 
-- `APPS='Desktop=https://10.147.20.5:8443'`: serves web apps on private addresses (for example over ZeroTier) at `/apps/<name>/`, behind this login, with a toolbar link each. Comma-separated `Name=URL`. HTTP and WebSockets are passed through; the app must use relative URLs and keeps its own login. An https app's certificate is not checked, so only use it over a private network.
+- `APPS='Desktop=https://10.147.20.5:8443'`: serves web apps on private addresses (for example over ZeroTier) at `/apps/<name>/`, behind this login, with a toolbar link each. Comma-separated `Name=URL`; the URL may include a path (`Desktop=https://10.147.20.5:8443/sub`). HTTP and WebSockets are passed through; the app must use relative URLs and keeps its own login. An https app's certificate is not checked, so only use it over a private network.
 
 Without a domain, connect through a tunnel:
 

@@ -70,7 +70,7 @@ const authed = (req) => {
 
 function appFor(reqUrl) {
   const m = /^\/apps\/([a-z0-9-]+)(\/.*)?$/s.exec(reqUrl), a = m && APPS.get(m[1]);
-  return a && { ...a, slug: m[1], rest: m[2] || '' };
+  return a && { ...a, slug: m[1], rest: m[2] || '', base: a.url.pathname.replace(/\/$/, '') }; // an app URL may carry a path: Name=https://host:port/sub
 }
 // What the app gets: its own host, and every cookie except this login's
 function upHeaders(req, u) {
@@ -107,7 +107,7 @@ const server = http.createServer(async (req, res) => {
     if (!app.rest) return send(301, '', 'text/plain', { location: `/apps/${app.slug}/` });
     const { url: u } = app, secure = u.protocol === 'https:';
     // shortcut: an https app's certificate is not checked (self-signed apps); the path is a private network such as ZeroTier, pin the cert if that changes
-    const up = (secure ? https : http).request({ host: u.hostname, port: u.port || (secure ? 443 : 80), method: req.method, path: app.rest, headers: upHeaders(req, u), rejectUnauthorized: false }, (r) => {
+    const up = (secure ? https : http).request({ host: u.hostname, port: u.port || (secure ? 443 : 80), method: req.method, path: app.base + app.rest, headers: upHeaders(req, u), rejectUnauthorized: false }, (r) => {
       const h = { ...r.headers, 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY' };
       if (h['set-cookie']) h['set-cookie'] = h['set-cookie'].map((c) => cookiePath(c, app.slug));
       res.writeHead(r.statusCode, h); r.pipe(res);
@@ -265,7 +265,7 @@ server.on('upgrade', (req, sock, head) => {
     const up = secure ? tls.connect({ host: u.hostname, port, servername: net.isIP(u.hostname) ? '' : u.hostname, rejectUnauthorized: false }) : net.connect(port, u.hostname);
     up.once(secure ? 'secureConnect' : 'connect', () => {
       up.setNoDelay(true); sock.setNoDelay(true);
-      up.write(`GET ${app.rest} HTTP/1.1\r\n` + Object.entries(upHeaders(req, u)).map(([k, v]) => `${k}: ${v}\r\n`).join('') + '\r\n');
+      up.write(`GET ${app.base}${app.rest} HTTP/1.1\r\n` + Object.entries(upHeaders(req, u)).map(([k, v]) => `${k}: ${v}\r\n`).join('') + '\r\n');
       if (head.length) up.write(head);
       sock.pipe(up).pipe(sock);
     });
