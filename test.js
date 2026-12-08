@@ -91,7 +91,7 @@ test('auth gates everything that matters', async (t) => {
 
 test('Pyd sign-in and sessions that survive a restart', async (t) => {
   const sock = path.join(os.tmpdir(), `rb-test2-${process.pid}.sock`), state = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-state-'));
-  const app = http.createServer((q, r) => r.end(JSON.stringify({ cookie: q.headers.cookie || '', user: q.headers['x-pyd-user'] || '' })));
+  const app = http.createServer((q, r) => r.end(JSON.stringify({ cookie: q.headers.cookie || '', user: q.headers['x-pyd-user'] || '', key: q.headers['x-rb-proxy'] || '' })));
   await new Promise((r) => app.listen(0, '127.0.0.1', r)); t.after(() => app.close());
   const start = (extra = {}) => { const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, STATE_DIRECTORY: state, RB_APPS: `A=http://127.0.0.1:${app.address().port}`, ...extra } }); t.after(() => p.kill()); return p; };
   const req = (method, url, headers = {}, body) => new Promise((resolve, reject) => {
@@ -112,5 +112,9 @@ test('Pyd sign-in and sessions that survive a restart', async (t) => {
   assert.equal((await req('GET', '/app.js', { 'x-pyd-user': 'abc' })).res.statusCode, 200, 'nginx vouched through Pyd');
   assert.equal((await req('GET', '/app.js', { 'x-pyd-user': '' })).res.statusCode, 401);
   const seen = JSON.parse((await req('GET', '/apps/a/x', { 'x-pyd-user': 'abc', cookie: 'pyd_e=secret; s=1' })).d);
-  assert.deepEqual(seen, { cookie: 's=1', user: '' }, 'the proxied app sees neither the Pyd cookie nor the header');
+  assert.deepEqual(seen, { cookie: 's=1', user: '', key: '' }, 'the proxied app sees neither the Pyd cookie nor the header');
+  p.kill(); await new Promise((r) => p.once('exit', r));
+  p = start({ RB_APP_KEY: 'k'.repeat(40) }); await up();
+  assert.equal(JSON.parse((await req('GET', '/apps/a/x', { cookie, 'x-rb-proxy': 'forged' })).d).key, 'k'.repeat(40), 'apps get the key, never a client-sent one');
+  assert.equal((await req('GET', '/apps/a/x', { 'x-rb-proxy': 'k'.repeat(40) })).res.statusCode, 401, 'the key is not a way in to rb');
 });

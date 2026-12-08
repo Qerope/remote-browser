@@ -43,6 +43,7 @@ const APPS = new Map((process.env.RB_APPS || '').split(',').map((s) => s.trim())
 // counts as signed in. RB_PYD_SIGNIN is where the login page's Pyd button goes. Only set it when nginx always
 // overwrites X-Pyd-User (see deploy/nginx.conf): anyone who can reach the socket directly could send it.
 const PYD_SIGNIN = process.env.RB_PYD_SIGNIN || '';
+const APP_KEY = process.env.RB_APP_KEY || ''; // sent to apps as X-RB-Proxy: they trust a request that carries it as signed in here
 // Downloads (optional): each finished download is uploaded to Pyd under Downloads/ with a token that can only add files there.
 const PYD_URL = (process.env.RB_PYD_URL || '').replace(/\/$/, ''), DROP_TOKEN = process.env.RB_PYD_DROP_TOKEN || '';
 const DOWNLOADS = !!(PYD_URL && DROP_TOKEN);
@@ -91,7 +92,8 @@ function upHeaders(req, u) {
   const h = { ...req.headers, host: u.host };
   const c = (h.cookie || '').split(/; */).filter((x) => x && !x.startsWith('rb=') && !x.startsWith('pyd_e=')).join('; ');
   if (c) h.cookie = c; else delete h.cookie;
-  delete h['x-real-ip']; delete h['x-forwarded-proto']; delete h['x-pyd-user'];
+  delete h['x-real-ip']; delete h['x-forwarded-proto']; delete h['x-pyd-user']; delete h['x-rb-proxy'];
+  if (APP_KEY) h['x-rb-proxy'] = APP_KEY;
   return h;
 }
 const cookiePath = (c, slug) => /;\s*path=/i.test(c) ? c.replace(/;\s*path=[^;]*/i, `; Path=/apps/${slug}/`) : `${c}; Path=/apps/${slug}/`;
