@@ -39,10 +39,20 @@ const APPS = new Map((process.env.RB_APPS || '').split(',').map((s) => s.trim())
   if (!name?.trim() || !url || !/^https?:$/.test(url.protocol)) { console.error('RB_APPS entries must be Name=http(s)://host:port'); process.exit(1); }
   return [name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), { name: name.trim(), url }];
 }));
+// Pyd sign-in (optional): nginx asks Pyd who the browser is (auth_request) and passes it as X-Pyd-User, which then
+// counts as signed in. RB_PYD_SIGNIN is where the login page's Pyd button goes. Only set it when nginx always
+// overwrites X-Pyd-User (see deploy/nginx.conf): anyone who can reach the socket directly could send it.
+const PYD_SIGNIN = process.env.RB_PYD_SIGNIN || '';
+// Downloads (optional): each finished download is uploaded to Pyd under Downloads/ with a token that can only add files there.
+const PYD_URL = (process.env.RB_PYD_URL || '').replace(/\/$/, ''), DROP_TOKEN = process.env.RB_PYD_DROP_TOKEN || '';
+const DOWNLOADS = !!(PYD_URL && DROP_TOKEN);
+const MAX_DOWNLOAD = 95 << 20; // Cloudflare refuses request bodies over 100 MB
+const STATE = process.env.STATE_DIRECTORY || '.'; // systemd StateDirectory
 const LINKS = [...APPS].map(([slug, a]) => `<a href="/apps/${slug}/" target="_blank" rel="noopener">${esc(a.name)}</a>`).join('\n  ');
 if (PASSWORD.length < 12 || !/^[A-Z2-7]{16,}$/i.test(TOTP)) { console.error('RB_PASSWORD (12+ chars) and RB_TOTP_SECRET (base32, 16+ chars) are required'); process.exit(1); }
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest();
+const loginPage = () => pub('login.html').toString().replace('<!--pyd-->', PYD_SIGNIN ? `<a class="pyd" href="${esc(PYD_SIGNIN)}">Sign in with Pyd</a>` : '');
 const pub = (f) => fs.readFileSync(new URL('./public/' + f, import.meta.url));
 const FILES = { '/app.js': ['app.js', 'text/javascript', true], '/vnc.js': ['vnc.js', 'text/javascript', true], '/scripts.js': ['scripts.js', 'text/javascript', true], '/scripts.html': ['scripts.html', 'text/html', true], '/vnc.html': ['vnc.html', 'text/html', true], '/style.css': ['style.css', 'text/css', false] };
 const NOVNC = new URL('./node_modules/@novnc/novnc/', import.meta.url).pathname.replace(/\/$/, '');
@@ -51,10 +61,13 @@ const HEAD = {
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store',
 };
 
-// ---- auth: password + TOTP, in-memory sessions, per-IP login throttle ----
-const sessions = new Map(); // token -> expiry
+// ---- auth: password + TOTP (or Pyd, above), sessions kept on disk as hashes, per-IP login throttle ----
+const SESSIONS = path.join(STATE, 'sessions.json');
+const sessions = new Map(); // sha256(token) hex -> expiry
+try { for (const [h, exp] of Object.entries(JSON.parse(fs.readFileSync(SESSIONS, 'utf8')))) if (exp > Date.now()) sessions.set(h, exp); } catch {}
+const saveSessions = () => { try { fs.writeFileSync(SESSIONS + '.tmp', JSON.stringify(Object.fromEntries(sessions)), { mode: 0o600 }); fs.renameSync(SESSIONS + '.tmp', SESSIONS); } catch (e) { console.error('sessions not saved:', e.message); } };
 const fails = new Map(); // ip -> failure timestamps
-let lastStep = 0; // a TOTP code works once
+let lastStep = 0; // a TOTP code works once, for everyone: a code seen on screen can't be replayed (apps sign in through Pyd instead)
 const same = (a, b) => crypto.timingSafeEqual(sha(a), sha(b));
 const codeOk = (code) => {
   for (const d of [-1, 0, 1]) {
@@ -64,8 +77,9 @@ const codeOk = (code) => {
   return false;
 };
 const authed = (req) => {
+  if (PYD_SIGNIN && req.headers['x-pyd-user']) return true;
   const t = /(?:^|; )rb=([a-f0-9]{64})/.exec(req.headers.cookie || '')?.[1];
-  return !!t && (sessions.get(t) ?? 0) > Date.now();
+  return !!t && (sessions.get(sha(t).toString('hex')) ?? 0) > Date.now();
 };
 
 function appFor(reqUrl) {
@@ -75,9 +89,9 @@ function appFor(reqUrl) {
 // What the app gets: its own host, and every cookie except this login's
 function upHeaders(req, u) {
   const h = { ...req.headers, host: u.host };
-  const c = (h.cookie || '').split(/; */).filter((x) => x && !x.startsWith('rb=')).join('; ');
+  const c = (h.cookie || '').split(/; */).filter((x) => x && !x.startsWith('rb=') && !x.startsWith('pyd_e=')).join('; ');
   if (c) h.cookie = c; else delete h.cookie;
-  delete h['x-real-ip']; delete h['x-forwarded-proto'];
+  delete h['x-real-ip']; delete h['x-forwarded-proto']; delete h['x-pyd-user'];
   return h;
 }
 const cookiePath = (c, slug) => /;\s*path=/i.test(c) ? c.replace(/;\s*path=[^;]*/i, `; Path=/apps/${slug}/`) : `${c}; Path=/apps/${slug}/`;
@@ -94,10 +108,11 @@ const server = http.createServer(async (req, res) => {
     const form = new URLSearchParams(body);
     if (!(same(form.get('password') ?? '', PASSWORD) && codeOk((form.get('code') ?? '').replace(/\s/g, '')))) {
       fails.set(ip, [...recent, now]); if (fails.size > 1000) fails.clear();
-      return send(401, pub('login.html').toString().replace('<!--err-->', '<p>Wrong password or code.</p>'));
+      return send(401, loginPage().replace('<!--err-->', '<p>Wrong password or code.</p>'));
     }
     const token = crypto.randomBytes(32).toString('hex');
-    sessions.set(token, now + 7 * 864e5);
+    for (const [h, exp] of sessions) if (exp < now) sessions.delete(h);
+    sessions.set(sha(token).toString('hex'), now + 7 * 864e5); saveSessions();
     const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
     return send(303, '', 'text/plain', { location: '/', 'set-cookie': `rb=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800${secure}` });
   }
@@ -133,7 +148,7 @@ const server = http.createServer(async (req, res) => {
     return send(204, '', 'text/plain');
   }
   if (req.method !== 'GET') return send(405, '');
-  if (url === '/') return authed(req) ? send(200, pub('index.html').toString().replace('<!--links-->', LINKS)) : send(200, pub('login.html'));
+  if (url === '/') return authed(req) ? send(200, pub('index.html').toString().replace('<!--links-->', LINKS)) : send(200, loginPage());
   if (url.startsWith('/novnc/')) { // noVNC library files only
     const f = path.join(NOVNC, url.slice(7));
     if (!authed(req) || !/^(core|vendor)\//.test(path.relative(NOVNC, f)) || !f.endsWith('.js') || !fs.existsSync(f)) return send(404, 'not found', 'text/plain');
@@ -172,18 +187,54 @@ function getCtx() {
   const major = chromeMajor();
   return (ctxP ??= chromium.launchPersistentContext(PROFILE, {
     // Full Chromium in new-headless mode and without automation flags, so sites see an ordinary browser (fewer captchas).
-    channel: 'chromium', headless: true, chromiumSandbox: true, acceptDownloads: false, viewport: { width: 1280, height: 720 },
+    channel: 'chromium', headless: true, chromiumSandbox: true, acceptDownloads: DOWNLOADS, viewport: { width: 1280, height: 720 },
     locale: 'en-US', ignoreDefaultArgs: ['--enable-automation'], args: ['--disable-blink-features=AutomationControlled', ...(PROXY ? ['--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,' + Buffer.from(PAC).toString('base64')] : [])],
     ...(major && { userAgent: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36` }),
-  }).then((ctx) => {
+  }).then(async (ctx) => {
+    // Copy out: what a page puts on the clipboard (Copy buttons) goes to the viewer.
+    await ctx.exposeBinding('__rbClip', ({ page }, text) => { if (viewer?.page === page && typeof text === 'string') sendJson(viewer, { t: 'clip', s: text.slice(0, 100_000) }); });
+    await ctx.addInitScript(CLIP_HOOK);
     ctx.on('close', () => (ctxP = undefined));
     ctx.pages().forEach(wire);
     ctx.on('page', (p) => { wire(p); if (viewer) attach(viewer, p); });
     return ctx;
   }, (e) => { ctxP = undefined; throw e; }));
 }
+// Runs in every page before its own scripts. The page can't tell the difference: its writes still succeed.
+const CLIP_HOOK = `(() => {
+  const out = (t) => { try { if (t) window.__rbClip(String(t)); } catch {} };
+  const sel = () => { const a = document.activeElement; return a && typeof a.selectionStart === 'number' && a.value != null ? a.value.slice(a.selectionStart, a.selectionEnd) : String(getSelection() || ''); };
+  const cb = navigator.clipboard;
+  if (cb) { const w = cb.writeText?.bind(cb); if (w) cb.writeText = (t) => { out(t); return w(t).catch(() => {}); }; }
+  const ex = document.execCommand.bind(document);
+  document.execCommand = (c, ...a) => { if (/^(copy|cut)$/i.test(c)) out(sel()); return ex(c, ...a); };
+  document.addEventListener('copy', (e) => { setTimeout(() => out(e.clipboardData?.getData('text/plain') || sel())); }, true);
+})()`;
+// Ctrl+C in the viewer: the selection on the remote page.
+const copySelection = (p) => p.evaluate(() => { const a = document.activeElement; return a && typeof a.selectionStart === 'number' && a.value != null ? a.value.slice(a.selectionStart, a.selectionEnd) : String(getSelection() || ''); }).catch(() => '');
+
+async function saveDownload(d) {
+  const name = d.suggestedFilename().replace(/[\\/\x00-\x1f]/g, '_').slice(0, 200) || 'download';
+  const tell = (state, extra = {}) => viewer && sendJson(viewer, { t: 'dl', name, state, ...extra });
+  tell('downloading');
+  try {
+    const f = await d.path(); // waits for the download to finish
+    if (!f) throw new Error(await d.failure() || 'download failed');
+    const size = fs.statSync(f).size;
+    if (size > MAX_DOWNLOAD) throw new Error('too large for the upload (over 95 MB)');
+    const hash = crypto.createHash('sha256'); for await (const c of fs.createReadStream(f)) hash.update(c);
+    const hex = hash.digest('hex'), auth = { authorization: `Bearer ${DROP_TOKEN}` };
+    const put = await fetch(`${PYD_URL}/v1/blobs/${hex}`, { method: 'PUT', headers: auth, body: fs.createReadStream(f), duplex: 'half' });
+    if (!put.ok) throw new Error(`Pyd upload: HTTP ${put.status}`);
+    const r = await fetch(`${PYD_URL}/v1/files/commit`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ path: `Downloads/${name}`, sha: hex }) });
+    if (!r.ok) throw new Error(`Pyd: HTTP ${r.status}`);
+    tell('saved', { path: (await r.json()).path });
+  } catch (e) { tell('failed', { error: e.message }); console.error('download failed:', e.message); }
+  finally { d.delete().catch(() => {}); }
+}
 function wire(p) {
   applyScripts(p).catch(() => {});
+  if (DOWNLOADS) p.on('download', saveDownload);
   const upd = () => viewer && tabs(viewer);
   p.on('domcontentloaded', upd); p.on('framenavigated', upd); p.on('load', upd);
   p.on('close', async () => {
@@ -251,6 +302,7 @@ async function handle(v, m) {
     case 'back': return p.goBack();
     case 'fwd': return p.goForward();
     case 'reload': return p.reload();
+    case 'copy': { const s = await copySelection(p); if (s) sendJson(v, { t: 'clip', s: s.slice(0, 100_000) }); return; }
   }
 }
 

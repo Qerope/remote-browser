@@ -43,7 +43,7 @@ test('auth gates everything that matters', async (t) => {
   await new Promise((r) => app.listen(0, '127.0.0.1', r)); t.after(() => app.close());
   const appPort = app.address().port;
   const scriptsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-scripts-'));
-  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir, RB_APPS: `My <App>=http://127.0.0.1:${appPort},Sub=http://127.0.0.1:${appPort}/sub/` } });
+  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir, STATE_DIRECTORY: scriptsDir, RB_APPS: `My <App>=http://127.0.0.1:${appPort},Sub=http://127.0.0.1:${appPort}/sub/` } });
   t.after(() => p.kill());
   const req = (method, url, { body, cookie } = {}) => new Promise((resolve, reject) => {
     const r = http.request({ socketPath: sock, method, path: url, headers: { ...(cookie && { cookie }), ...(body && { 'content-type': 'application/x-www-form-urlencoded' }) } }, (res) => { let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => resolve({ res, d })); });
@@ -87,4 +87,30 @@ test('auth gates everything that matters', async (t) => {
   const rejected = (headers) => new Promise((resolve) => { const w = new WebSocket(`ws+unix://${sock}:/ws`, { headers }); w.on('open', () => resolve(false)); w.on('error', () => resolve(true)); });
   assert.ok(await rejected({}), 'ws without cookie');
   assert.ok(await rejected({ cookie, origin: 'http://evil.example' }), 'ws cross-origin');
+});
+
+test('Pyd sign-in and sessions that survive a restart', async (t) => {
+  const sock = path.join(os.tmpdir(), `rb-test2-${process.pid}.sock`), state = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-state-'));
+  const app = http.createServer((q, r) => r.end(JSON.stringify({ cookie: q.headers.cookie || '', user: q.headers['x-pyd-user'] || '' })));
+  await new Promise((r) => app.listen(0, '127.0.0.1', r)); t.after(() => app.close());
+  const start = (extra = {}) => { const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, STATE_DIRECTORY: state, RB_APPS: `A=http://127.0.0.1:${app.address().port}`, ...extra } }); t.after(() => p.kill()); return p; };
+  const req = (method, url, headers = {}, body) => new Promise((resolve, reject) => {
+    const r = http.request({ socketPath: sock, method, path: url, headers }, (res) => { let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => resolve({ res, d })); });
+    r.on('error', reject); r.end(body);
+  });
+  const up = async () => { for (let i = 0; i < 50; i++) { try { await req('GET', '/style.css'); return; } catch { await new Promise((r) => setTimeout(r, 100)); } } };
+  let p = start(); await up();
+  assert.equal((await req('GET', '/app.js', { 'x-pyd-user': 'x' })).res.statusCode, 401, 'X-Pyd-User means nothing unless enabled');
+  assert.doesNotMatch((await req('GET', '/')).d, /Sign in with Pyd/);
+  const ok = await req('POST', '/login', { 'content-type': 'application/x-www-form-urlencoded' }, `password=correct-horse-battery&code=${totp(SECRET)}`);
+  const cookie = ok.res.headers['set-cookie'][0].split(';')[0];
+  assert.doesNotMatch(fs.readFileSync(path.join(state, 'sessions.json'), 'utf8'), new RegExp(cookie.slice(3)), 'only hashes on disk');
+  p.kill(); await new Promise((r) => p.once('exit', r));
+  p = start({ RB_PYD_SIGNIN: 'https://qerope.me/pyd/sso?h=rb.qerope.me&p=/' }); await up();
+  assert.equal((await req('GET', '/app.js', { cookie })).res.statusCode, 200, 'session kept across a restart');
+  assert.match((await req('GET', '/')).d, /<a class="pyd" href="https:\/\/qerope.me\/pyd\/sso\?h=rb.qerope.me&#38;p=\/">Sign in with Pyd<\/a>/);
+  assert.equal((await req('GET', '/app.js', { 'x-pyd-user': 'abc' })).res.statusCode, 200, 'nginx vouched through Pyd');
+  assert.equal((await req('GET', '/app.js', { 'x-pyd-user': '' })).res.statusCode, 401);
+  const seen = JSON.parse((await req('GET', '/apps/a/x', { 'x-pyd-user': 'abc', cookie: 'pyd_e=secret; s=1' })).d);
+  assert.deepEqual(seen, { cookie: 's=1', user: '' }, 'the proxied app sees neither the Pyd cookie nor the header');
 });

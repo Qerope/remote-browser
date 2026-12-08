@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run as root from a checkout of this repo on Ubuntu 22.04+. Idempotent: safe to re-run to update.
-# Usage: sudo [DOMAIN=rb.example.com] [VNC=10.147.20.2:5900] [APPS='Name=https://host:port'] ./deploy/install.sh [login-user-to-grant-socket-access]
+# Usage: sudo [DOMAIN=rb.example.com] [VNC=10.147.20.2:5900] [APPS='Name=https://host:port'] [PYD_SECRET_URL=https://rb.example.com] ./deploy/install.sh [login-user-to-grant-socket-access]
 # PROXY=host:port sends all browser traffic through a SOCKS5 exit (see tools/mac-exit). No direct fallback: if the exit is down the browser has no internet, so your IP never flips mid-session.
 # DOMAIN sets up nginx + a Let's Encrypt cert. VNC enables the /vnc.html viewer for that host:port.
 # APPS serves web apps on private addresses under /apps/<name>/ behind this login (comma-separated Name=URL).
@@ -43,6 +43,19 @@ if [ -n "${DOMAIN:-}" ]; then
   systemctl restart nginx # restart, not reload: picks up the new group
   certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos --register-unsafely-without-email --redirect
   echo "Public at https://$DOMAIN"
+fi
+# Pyd on this host (docker container "pyd"): PYD_SECRET_URL=https://rb.example.com stores this browser's address in Pyd,
+# so the Pyd apps can open it (they sign in through Pyd, see RB_PYD_SIGNIN in the README). PYD_KEEP_TOTP=1 also
+# stores the password and TOTP secret, which Pyd builds from before that sign-in need.
+if [ -n "${PYD_SECRET_URL:-}" ]; then
+  python3 - "$PYD_SECRET_URL" "${PYD_KEEP_TOTP:-}" <<'EOF' | docker exec -i pyd python admin.py secret remote-browser
+import json, sys
+env = dict(l.rstrip("\n").split("=", 1) for l in open("/etc/remote-browser.env") if "=" in l)
+s = {"url": sys.argv[1].rstrip("/")}
+if sys.argv[2] == "1":
+    s |= {"password": env["RB_PASSWORD"], "totp": env["RB_TOTP_SECRET"]}
+print(json.dumps(s))
+EOF
 fi
 echo "2FA: add this secret to an authenticator app (SHA1, 6 digits): sudo grep TOTP /etc/remote-browser.env"
 echo "Running. Connect with: ssh -L 8080:/run/remote-browser/sock $ME@<this-host>  then open http://localhost:8080"

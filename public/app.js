@@ -16,7 +16,24 @@ ws.onmessage = async (e) => {
 ws.onclose = (e) => { document.title = 'Disconnected'; if (e.code !== 4000) setTimeout(() => location.reload(), 2000); else document.body.textContent = 'Opened in another window.'; };
 
 // tabs + address bar (page titles are untrusted: textContent only)
+let toastT;
+function toast(text, button) {
+  const t = $('toast'); clearTimeout(toastT);
+  t.replaceChildren(text); if (button) t.append(button); t.hidden = false;
+  toastT = setTimeout(() => (t.hidden = true), button ? 15000 : 4000);
+}
+// Copy out: straight to the clipboard when the browser allows it, otherwise a button (a tap counts as permission).
+function onClip(s) {
+  navigator.clipboard.writeText(s).then(() => toast('Copied'), () => {
+    const b = document.createElement('button'); b.textContent = 'Copy';
+    b.onclick = () => navigator.clipboard.writeText(s).then(() => toast('Copied'), () => toast('Copy failed'));
+    toast('', b);
+  });
+}
+const DL = { downloading: 'Downloading ', saved: 'Saved to Pyd: ', failed: 'Download failed: ' };
 function onMeta(m) {
+  if (m.t === 'clip') return onClip(m.s);
+  if (m.t === 'dl') return toast(DL[m.state] + (m.state === 'saved' ? m.path : m.name) + (m.error ? ` (${m.error})` : ''));
   if (m.t !== 'tabs') return;
   const nav = $('tabs'); nav.replaceChildren();
   m.tabs.forEach((t, i) => {
@@ -91,6 +108,7 @@ c.onkeydown = (e) => {
   const k = e.key === 'Meta' ? 'Control' : e.key;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return; // let the paste event fire
   e.preventDefault(); held.add(k); send({ t: 'key', d: 1, k });
+  if ((e.ctrlKey || e.metaKey) && /^[cx]$/i.test(e.key)) send({ t: 'copy' });
 };
 c.onkeyup = (e) => {
   e.preventDefault();
