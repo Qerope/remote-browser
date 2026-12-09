@@ -50,7 +50,9 @@ const DOWNLOADS = !!(PYD_URL && DROP_TOKEN);
 const MAX_DOWNLOAD = 95 << 20; // Cloudflare refuses request bodies over 100 MB
 const STATE = process.env.STATE_DIRECTORY || '.'; // systemd StateDirectory
 const LINKS = [...APPS].map(([slug, a]) => `<a href="/apps/${slug}/" target="_blank" rel="noopener">${esc(a.name)}</a>`).join('\n  ');
-if (PASSWORD.length < 12 || !/^[A-Z2-7]{16,}$/i.test(TOTP)) { console.error('RB_PASSWORD (12+ chars) and RB_TOTP_SECRET (base32, 16+ chars) are required'); process.exit(1); }
+// Pyd only: with RB_PYD_SIGNIN set and no RB_PASSWORD, the password + TOTP login doesn't exist; signing in is Pyd's job.
+const PYD_ONLY = !!PYD_SIGNIN && !PASSWORD;
+if (!PYD_ONLY && (PASSWORD.length < 12 || !/^[A-Z2-7]{16,}$/i.test(TOTP))) { console.error('Set RB_PYD_SIGNIN (Pyd sign-in only), or RB_PASSWORD (12+ chars) and RB_TOTP_SECRET (base32, 16+ chars)'); process.exit(1); }
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest();
 const loginPage = () => pub('login.html').toString().replace('<!--pyd-->', PYD_SIGNIN ? `<a class="pyd" href="${esc(PYD_SIGNIN)}">Sign in with Pyd</a>` : '');
@@ -79,6 +81,7 @@ const codeOk = (code) => {
 };
 const authed = (req) => {
   if (PYD_SIGNIN && req.headers['x-pyd-user']) return true;
+  if (PYD_ONLY) return false;
   const t = /(?:^|; )rb=([a-f0-9]{64})/.exec(req.headers.cookie || '')?.[1];
   return !!t && (sessions.get(sha(t).toString('hex')) ?? 0) > Date.now();
 };
@@ -102,6 +105,7 @@ const server = http.createServer(async (req, res) => {
   const send = (code, body, type = 'text/html; charset=utf-8', extra = {}) => { res.writeHead(code, { ...HEAD, 'content-type': type, ...extra }); res.end(body); };
   const url = new URL(req.url, 'http://x').pathname;
   if (req.method === 'POST' && url === '/login') {
+    if (PYD_ONLY) return send(404, 'not found', 'text/plain');
     let body = '';
     for await (const c of req) if ((body += c).length > 1024) return send(413, 'too large');
     const now = Date.now(), ip = req.headers['x-real-ip'] || 'local'; // set by nginx; the socket is not reachable otherwise
@@ -150,7 +154,8 @@ const server = http.createServer(async (req, res) => {
     return send(204, '', 'text/plain');
   }
   if (req.method !== 'GET') return send(405, '');
-  if (url === '/') return authed(req) ? send(200, pub('index.html').toString().replace('<!--links-->', LINKS)) : send(200, loginPage());
+  if (url === '/') return authed(req) ? send(200, pub('index.html').toString().replace('<!--links-->', LINKS))
+    : PYD_ONLY ? send(303, '', 'text/plain', { location: PYD_SIGNIN }) : send(200, loginPage());
   if (url.startsWith('/novnc/')) { // noVNC library files only
     const f = path.join(NOVNC, url.slice(7));
     if (!authed(req) || !/^(core|vendor)\//.test(path.relative(NOVNC, f)) || !f.endsWith('.js') || !fs.existsSync(f)) return send(404, 'not found', 'text/plain');
