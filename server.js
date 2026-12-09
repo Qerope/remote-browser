@@ -218,7 +218,8 @@ function getCtx() {
     // Copy out: what a page puts on the clipboard (Copy buttons) goes to the viewer.
     await ctx.exposeBinding('__rbClip', ({ page }, text) => { if (viewer?.page === page && typeof text === 'string') sendJson(viewer, { t: 'clip', s: text.slice(0, 100_000) }); });
     await ctx.addInitScript(CLIP_HOOK);
-    ctx.on('close', () => (ctxP = undefined));
+    const tick = setInterval(() => exportCookies(ctx), 30 * 60_000);
+    ctx.on('close', () => { ctxP = undefined; clearInterval(tick); });
     ctx.pages().forEach(wire);
     ctx.on('page', (p) => { wire(p); if (viewer) attach(viewer, p); });
     if (reopen?.length) { // the tabs that were open before an idle restart
@@ -255,10 +256,26 @@ function idleRestart() {
     const ctx = await ctxP.catch(() => null); if (!ctx || viewer) return;
     const urls = ctx.pages().map((p) => p.url()).filter((u) => /^https?:/.test(u));
     const used = () => os.totalmem() - os.freemem(), before = used();
+    await exportCookies(ctx);
     await ctx.close().catch(() => {});
     if (!viewer) reopen = urls;
     console.log(`idle restart: browser closed after ${IDLE_RESTART / 60_000} min unwatched, ${urls.length} tabs kept, ${Math.round((before - used()) / 2 ** 20)} MB freed`);
   }, IDLE_RESTART);
+}
+// YouTube sign-in for the Lyd server (RB_YT_COOKIES): this browser's Google and YouTube cookies in the Netscape format
+// yt-dlp reads, written when the viewer leaves, every 30 min while the browser runs, and before it closes. Only when
+// signed in, so a signed-out browser never replaces a good file.
+const YT_COOKIES = process.env.RB_YT_COOKIES || '';
+async function exportCookies(ctx) {
+  if (!YT_COOKIES || !ctx) return;
+  const cs = (await ctx.cookies().catch(() => [])).filter((c) => /(^|\.)(youtube|google)\.com$/.test(c.domain));
+  if (!cs.some((c) => /^(SID|__Secure-[13]PSID)$/.test(c.name))) return;
+  const line = (c) => [(c.httpOnly ? '#HttpOnly_' : '') + c.domain, c.domain.startsWith('.') ? 'TRUE' : 'FALSE', c.path,
+    c.secure ? 'TRUE' : 'FALSE', Math.max(0, Math.round(c.expires)), c.name, c.value].join('\t');
+  try {
+    fs.writeFileSync(YT_COOKIES + '.tmp', '# Netscape HTTP Cookie File\n' + cs.map(line).join('\n') + '\n', { mode: 0o600 });
+    fs.renameSync(YT_COOKIES + '.tmp', YT_COOKIES);
+  } catch (e) { console.error('cookie export failed:', e.message); }
 }
 async function saveDownload(d) {
   downloading++;
@@ -423,7 +440,7 @@ async function onConnect(ws) {
   viewer?.ws.close(4000, 'opened elsewhere');
   const v = (viewer = { ws, page: null, cdp: null, w: 1280, h: 720, q: Promise.resolve(), lock: Promise.resolve(), pend: {} });
   clearTimeout(idleT);
-  ws.on('close', () => { detach(v); if (viewer === v) { viewer = null; idleRestart(); } });
+  ws.on('close', () => { detach(v); if (viewer === v) { viewer = null; idleRestart(); ctxP?.then(exportCookies, () => {}); } });
   ws.on('message', (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (m.t === 'ack') return v.release?.();
@@ -448,4 +465,4 @@ async function onConnect(ws) {
 
 if (isNaN(LISTEN)) { fs.rmSync(LISTEN, { force: true }); server.listen(LISTEN, () => fs.chmodSync(LISTEN, 0o660)); }
 else server.listen(+LISTEN, '127.0.0.1');
-for (const s of ['SIGINT', 'SIGTERM']) process.on(s, async () => { await (await ctxP)?.close().catch(() => {}); process.exit(0); });
+for (const s of ['SIGINT', 'SIGTERM']) process.on(s, async () => { const c = await ctxP?.catch(() => null); await exportCookies(c); await c?.close().catch(() => {}); process.exit(0); });
