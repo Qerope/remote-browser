@@ -4,14 +4,15 @@ const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') +
 const send = (o) => ws.readyState === 1 && ws.send(JSON.stringify(o));
 
 // frames
-let latest = 0;
+let latest = 0, view = null;
 ws.onmessage = async (e) => {
   if (typeof e.data === 'string') return onMeta(JSON.parse(e.data));
   const n = ++latest, bm = await createImageBitmap(e.data);
   send({ t: 'ack' }); // tells the server it may send the next frame
   if (n !== latest) return bm.close();
-  if (c.width !== bm.width || c.height !== bm.height) { c.width = bm.width; c.height = bm.height; }
-  g.drawImage(bm, 0, 0); bm.close();
+  // the canvas is the page's size; on a slow link frames come smaller and are drawn scaled up
+  if (!view && (c.width !== bm.width || c.height !== bm.height)) { c.width = bm.width; c.height = bm.height; }
+  g.drawImage(bm, 0, 0, c.width, c.height); bm.close();
 };
 ws.onclose = (e) => { document.title = 'Disconnected'; if (e.code !== 4000) { toast('Disconnected · reconnecting'); setTimeout(() => location.reload(), 2000); } else {
   const m = document.createElement('main'), h = document.createElement('h1'), b = document.createElement('button');
@@ -26,6 +27,22 @@ function toast(text, button) {
   t.replaceChildren(text); if (button) t.append(button); t.hidden = false;
   toastT = setTimeout(() => (t.hidden = true), button ? 15000 : 4000);
 }
+// The page opened a file picker: choose files here, they go to the page.
+function onPick(m) {
+  const input = document.createElement('input'); input.type = 'file'; input.multiple = !!m.multiple;
+  input.onchange = async () => {
+    toast(`Sending ${input.files.length > 1 ? input.files.length + ' files' : input.files[0].name}…`);
+    try {
+      for (const f of input.files) {
+        const r = await fetch('/api/upload', { method: 'POST', headers: { 'x-rb': '1', 'x-name': encodeURIComponent(f.name), 'content-type': f.type || 'application/octet-stream' }, body: f });
+        if (!r.ok) throw new Error(await r.text());
+      }
+      send({ t: 'picked' }); toast('Sent');
+    } catch (e) { send({ t: 'picked' }); toast(e.message); }
+  };
+  const b = document.createElement('button'); b.textContent = m.multiple ? 'Choose files' : 'Choose a file'; b.onclick = () => input.click();
+  toast('', b);
+}
 // Copy out: straight to the clipboard when the browser allows it, otherwise a button (a tap counts as permission).
 function onClip(s) {
   navigator.clipboard.writeText(s).then(() => toast('Copied'), () => {
@@ -37,6 +54,8 @@ function onClip(s) {
 const DL = { downloading: 'Downloading ', saved: 'Saved to Pyd: ', failed: 'Download failed: ' };
 function onMeta(m) {
   if (m.t === 'clip') return onClip(m.s);
+  if (m.t === 'view') { view = m; if (c.width !== m.w || c.height !== m.h) { c.width = m.w; c.height = m.h; } return; }
+  if (m.t === 'pick') return onPick(m);
   if (m.t === 'dl') return toast(DL[m.state] + (m.state === 'saved' ? m.path : m.name) + (m.error ? ` (${m.error})` : ''));
   if (m.t !== 'tabs') return;
   const nav = $('tabs'); nav.replaceChildren();

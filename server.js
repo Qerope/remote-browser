@@ -6,6 +6,7 @@ import tls from 'node:tls';
 import https from 'node:https';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
+import os from 'node:os';
 import { chromium } from 'playwright-core';
 import { WebSocketServer } from 'ws';
 import { normUrl } from './url.js';
@@ -47,6 +48,7 @@ const APP_KEY = process.env.RB_APP_KEY || ''; // sent to apps as X-RB-Proxy: the
 // Downloads (optional): each finished download is uploaded to Pyd under Downloads/ with a token that can only add files there.
 const PYD_URL = (process.env.RB_PYD_URL || '').replace(/\/$/, ''), DROP_TOKEN = process.env.RB_PYD_DROP_TOKEN || '';
 const DOWNLOADS = !!(PYD_URL && DROP_TOKEN);
+const MAX_PICK = 50 << 20; // Playwright's limit for files handed over in memory
 const MAX_DOWNLOAD = 95 << 20; // Cloudflare refuses request bodies over 100 MB
 const STATE = process.env.STATE_DIRECTORY || '.'; // systemd StateDirectory
 const LINKS = [...APPS].map(([slug, a]) => `<a href="/apps/${slug}/" target="_blank" rel="noopener">${esc(a.name)}</a>`).join('\n  ');
@@ -141,6 +143,15 @@ const server = http.createServer(async (req, res) => {
     up.on('error', () => send(502, `${app.name} is not reachable`, 'text/plain'));
     return req.pipe(up);
   }
+  if (url === '/api/upload') { // a file for the page's open file picker (sent in the request body, one file each)
+    if (req.method !== 'POST' || !authed(req) || req.headers['x-rb'] !== '1') return send(401, 'unauthorized', 'text/plain');
+    const v = viewer; if (!v?.chooser) { req.resume(); return send(409, 'No file picker is open', 'text/plain'); }
+    const name = (() => { try { return decodeURIComponent(req.headers['x-name'] || ''); } catch { return ''; } })().replace(/[\\/\x00-\x1f]/g, '_').slice(0, 200) || 'file';
+    let n = v.picked.reduce((a, f) => a + f.buffer.length, 0); const chunks = [];
+    for await (const c of req) { if ((n += c.length) > MAX_PICK) { req.resume(); return send(413, 'Too large: 50 MB in all', 'text/plain'); } chunks.push(c); }
+    v.picked.push({ name, mimeType: String(req.headers['content-type'] || 'application/octet-stream').slice(0, 100), buffer: Buffer.concat(chunks) });
+    return send(204, '', 'text/plain');
+  }
   if (url.startsWith('/api/scripts')) {
     if (!authed(req)) return send(401, 'unauthorized', 'text/plain');
     const name = decodeURIComponent(url.slice(13));
@@ -210,6 +221,11 @@ function getCtx() {
     ctx.on('close', () => (ctxP = undefined));
     ctx.pages().forEach(wire);
     ctx.on('page', (p) => { wire(p); if (viewer) attach(viewer, p); });
+    if (reopen?.length) { // the tabs that were open before an idle restart
+      const [first, ...rest] = reopen; reopen = null;
+      await (ctx.pages()[0] ?? await ctx.newPage()).goto(first, { waitUntil: 'commit' }).catch(() => {});
+      for (const u of rest) (await ctx.newPage()).goto(u, { waitUntil: 'commit' }).catch(() => {});
+    }
     return ctx;
   }, (e) => { ctxP = undefined; throw e; }));
 }
@@ -226,7 +242,29 @@ const CLIP_HOOK = `(() => {
 // Ctrl+C in the viewer: the selection on the remote page.
 const copySelection = (p) => p.evaluate(() => { const a = document.activeElement; return a && typeof a.selectionStart === 'number' && a.value != null ? a.value.slice(a.selectionStart, a.selectionEnd) : String(getSelection() || ''); }).catch(() => '');
 
+// Chromium only grows over days: with nobody watching for an hour it's closed, and opened again with the same tabs
+// (cookies and logins live in the profile) when someone connects.
+const IDLE_RESTART = +(process.env.RB_IDLE_RESTART_MIN ?? 60) * 60_000;
+let idleT, reopen = null, downloading = 0;
+function idleRestart() {
+  clearTimeout(idleT);
+  if (!IDLE_RESTART) return;
+  idleT = setTimeout(async () => {
+    if (viewer || !ctxP) return;
+    if (downloading) return idleRestart();
+    const ctx = await ctxP.catch(() => null); if (!ctx || viewer) return;
+    const urls = ctx.pages().map((p) => p.url()).filter((u) => /^https?:/.test(u));
+    const used = () => os.totalmem() - os.freemem(), before = used();
+    await ctx.close().catch(() => {});
+    if (!viewer) reopen = urls;
+    console.log(`idle restart: browser closed after ${IDLE_RESTART / 60_000} min unwatched, ${urls.length} tabs kept, ${Math.round((before - used()) / 2 ** 20)} MB freed`);
+  }, IDLE_RESTART);
+}
 async function saveDownload(d) {
+  downloading++;
+  try { await saveDownload1(d); } finally { downloading--; }
+}
+async function saveDownload1(d) {
   const name = d.suggestedFilename().replace(/[\\/\x00-\x1f]/g, '_').slice(0, 200) || 'download';
   const tell = (state, extra = {}) => viewer && sendJson(viewer, { t: 'dl', name, state, ...extra });
   tell('downloading');
@@ -248,6 +286,13 @@ async function saveDownload(d) {
 function wire(p) {
   applyScripts(p).catch(() => {});
   if (DOWNLOADS) p.on('download', saveDownload);
+  // A page's file picker: the viewer is asked for the files, which are handed to the page from memory (Playwright
+  // cleans up after itself, nothing of ours stays on disk).
+  p.on('filechooser', (fc) => {
+    if (viewer?.page !== p) return;
+    viewer.chooser = fc; viewer.picked = [];
+    sendJson(viewer, { t: 'pick', multiple: fc.isMultiple() });
+  });
   const upd = () => viewer && tabs(viewer);
   p.on('domcontentloaded', upd); p.on('framenavigated', upd); p.on('load', upd);
   p.on('close', async () => {
@@ -271,26 +316,43 @@ const attach = (v, page) => (v.lock = v.lock.then(() => doAttach(v, page)).catch
 async function sharpen(v, cdp, seq) {
   if (v.cdp !== cdp || v.seq !== seq || v.inflight > 1 || v.ws.readyState !== 1) return;
   const r = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 88 }).catch(() => null);
-  if (r && v.cdp === cdp && v.seq === seq && v.ws.readyState === 1) { v.ws.send(Buffer.from(r.data, 'base64')); v.inflight++; }
+  if (r && v.cdp === cdp && v.seq === seq && v.ws.readyState === 1) { v.ws.send(Buffer.from(r.data, 'base64')); v.inflight++; v.sent.push(Date.now()); }
+}
+// Frame quality follows the link: the time from sending a frame to its ack. A slow link gets smaller, rougher frames
+// (the viewer scales them up) so the picture keeps up; a pause then sends one sharp full-size frame as before.
+const LEVELS = [{ q: 50, k: 1 }, { q: 40, k: 1 }, { q: 35, k: 0.75 }, { q: 30, k: 0.5 }];
+const cast = (v) => ({ format: 'jpeg', quality: LEVELS[v.level].q, maxWidth: Math.round(v.w * LEVELS[v.level].k), maxHeight: Math.round(v.h * LEVELS[v.level].k) });
+function adapt(v, cdp) {
+  const want = v.rtt > 900 ? 3 : v.rtt > 450 ? 2 : v.rtt > 200 ? 1 : 0;
+  // one step at a time, worse quickly (2 s) and better slowly (8 s)
+  const next = want > v.level ? v.level + 1 : want < v.level ? v.level - 1 : v.level;
+  if (next === v.level || Date.now() - v.levelAt < (next > v.level ? 2000 : 8000)) return;
+  v.level = next; v.levelAt = Date.now();
+  // Chromium keeps a running screencast's settings: stop it and start again with the new ones
+  cdp.send('Page.stopScreencast').then(() => v.cdp === cdp && cdp.send('Page.startScreencast', cast(v))).catch(() => {});
 }
 async function doAttach(v, page) {
   await detach(v);
   v.page = page;
   await page.setViewportSize({ width: v.w, height: v.h }).catch(() => {});
+  sendJson(v, { t: 'view', w: v.w, h: v.h });
   const cdp = (v.cdp = await page.context().newCDPSession(page));
-  v.inflight = 0; v.deferred = []; v.seq = 0;
+  v.inflight = 0; v.deferred = []; v.seq = 0; v.sent = []; v.rtt ??= 100; v.level ??= 0; v.levelAt = Date.now();
   // Pacing: the client acks every frame it receives; Chromium is only told to continue while <3 frames are unacked,
   // so a slow link lowers the frame rate instead of building up seconds of lag.
   const ack = (f) => cdp.send('Page.screencastFrameAck', { sessionId: f.sessionId }).catch(() => {});
-  v.release = () => { v.inflight = Math.max(0, v.inflight - 1); const f = v.deferred.shift(); if (f) ack(f); };
+  v.release = () => {
+    v.inflight = Math.max(0, v.inflight - 1); const f = v.deferred.shift(); if (f) ack(f);
+    const t = v.sent.shift(); if (t) { v.rtt = 0.8 * v.rtt + 0.2 * (Date.now() - t); adapt(v, cdp); }
+  };
   cdp.on('Page.screencastFrame', (f) => {
     if (v.cdp !== cdp || v.ws.readyState !== 1) return;
-    v.ws.send(Buffer.from(f.data, 'base64')); v.inflight++; v.seq++;
+    v.ws.send(Buffer.from(f.data, 'base64')); v.inflight++; v.seq++; v.sent.push(Date.now());
     if (v.inflight < 3) ack(f); else v.deferred.push(f);
     clearTimeout(v.idle); const seq = v.seq;
     v.idle = setTimeout(() => sharpen(v, cdp, seq), 300); // motion frames are low quality; once still, send one crisp frame
   });
-  await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 50, maxWidth: v.w, maxHeight: v.h });
+  await cdp.send('Page.startScreencast', cast(v));
   await page.bringToFront().catch(() => {});
   tabs(v);
 }
@@ -303,6 +365,11 @@ async function handle(v, m) {
   if (m.t === 'newtab') return void (await ctx.newPage());
   if (m.t === 'tab') return attach(v, ctx.pages()[m.i] ?? p);
   if (m.t === 'close') return void (await ctx.pages()[m.i]?.close());
+  if (m.t === 'picked') {
+    const fc = v.chooser, files = v.picked ?? []; v.chooser = null; v.picked = [];
+    if (fc && files.length) await fc.setFiles(fc.isMultiple() ? files : files.slice(0, 1)).catch((e) => sendJson(v, { t: 'dl', state: 'failed', name: 'upload', error: e.message }));
+    return;
+  }
   const btn = BTN[m.b] ? m.b : 'left', x = num(m.x, 0, 4096), y = num(m.y, 0, 4096);
   switch (m.t) {
     case 'move': return p.mouse.move(x, y);
@@ -355,7 +422,8 @@ function onVnc(ws, { host, port }) {
 async function onConnect(ws) {
   viewer?.ws.close(4000, 'opened elsewhere');
   const v = (viewer = { ws, page: null, cdp: null, w: 1280, h: 720, q: Promise.resolve(), lock: Promise.resolve(), pend: {} });
-  ws.on('close', () => { detach(v); if (viewer === v) viewer = null; });
+  clearTimeout(idleT);
+  ws.on('close', () => { detach(v); if (viewer === v) { viewer = null; idleRestart(); } });
   ws.on('message', (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (m.t === 'ack') return v.release?.();
