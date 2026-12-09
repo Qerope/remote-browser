@@ -60,7 +60,7 @@ const pub = (f) => fs.readFileSync(new URL('./public/' + f, import.meta.url));
 const FILES = { '/app.js': ['app.js', 'text/javascript', true], '/vnc.js': ['vnc.js', 'text/javascript', true], '/scripts.js': ['scripts.js', 'text/javascript', true], '/scripts.html': ['scripts.html', 'text/html', true], '/vnc.html': ['vnc.html', 'text/html', true], '/style.css': ['style.css', 'text/css', false] };
 const NOVNC = new URL('./node_modules/@novnc/novnc/', import.meta.url).pathname.replace(/\/$/, '');
 const HEAD = {
-  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'" + (PYD_URL ? `; report-uri ${PYD_URL}/v1/csp-report` : ''),
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store',
 };
 

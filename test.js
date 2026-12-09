@@ -114,7 +114,8 @@ test('Pyd sign-in and sessions that survive a restart', async (t) => {
   const seen = JSON.parse((await req('GET', '/apps/a/x', { 'x-pyd-user': 'abc', cookie: 'pyd_e=secret; s=1' })).d);
   assert.deepEqual(seen, { cookie: 's=1', user: '', key: '' }, 'the proxied app sees neither the Pyd cookie nor the header');
   p.kill(); await new Promise((r) => p.once('exit', r));
-  p = start({ RB_APP_KEY: 'k'.repeat(40) }); await up();
+  p = start({ RB_APP_KEY: 'k'.repeat(40), RB_PYD_URL: 'https://qerope.me/pyd/' }); await up();
+  assert.match((await req('GET', '/style.css')).res.headers['content-security-policy'], /; report-uri https:\/\/qerope.me\/pyd\/v1\/csp-report$/);
   assert.equal(JSON.parse((await req('GET', '/apps/a/x', { cookie, 'x-rb-proxy': 'forged' })).d).key, 'k'.repeat(40), 'apps get the key, never a client-sent one');
   assert.equal((await req('GET', '/apps/a/x', { 'x-rb-proxy': 'k'.repeat(40) })).res.statusCode, 401, 'the key is not a way in to rb');
   p.kill(); await new Promise((r) => p.once('exit', r));
@@ -125,6 +126,7 @@ test('Pyd sign-in and sessions that survive a restart', async (t) => {
   assert.equal((await req('POST', '/login', { 'content-type': 'application/x-www-form-urlencoded' }, 'password=x&code=1')).res.statusCode, 404, 'no password login');
   assert.equal((await req('GET', '/app.js', { cookie })).res.statusCode, 401, 'old password sessions no longer count');
   assert.equal((await req('GET', '/app.js', { 'x-pyd-user': 'abc' })).res.statusCode, 200);
+  assert.doesNotMatch(home.res.headers['content-security-policy'], /report-uri/, 'no Pyd URL, no reports');
   p.kill(); await new Promise((r) => p.once('exit', r));
   const bad = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: '', RB_TOTP_SECRET: '', RB_PYD_SIGNIN: '', STATE_DIRECTORY: state } });
   assert.equal(await new Promise((r) => bad.once('exit', r)), 1, 'refuses to start with no way to sign in');
