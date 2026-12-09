@@ -13,7 +13,7 @@ ws.onmessage = async (e) => {
   if (c.width !== bm.width || c.height !== bm.height) { c.width = bm.width; c.height = bm.height; }
   g.drawImage(bm, 0, 0); bm.close();
 };
-ws.onclose = (e) => { document.title = 'Disconnected'; if (e.code !== 4000) setTimeout(() => location.reload(), 2000); else document.body.textContent = 'Opened in another window.'; };
+ws.onclose = (e) => { document.title = 'Disconnected'; if (e.code !== 4000) { toast('Disconnected · reconnecting'); setTimeout(() => location.reload(), 2000); } else document.body.textContent = 'Opened in another window.'; };
 
 // tabs + address bar (page titles are untrusted: textContent only)
 let toastT;
