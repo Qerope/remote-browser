@@ -45,7 +45,7 @@ function onMeta(m) {
   });
   const add = document.createElement('button'); add.textContent = '+'; add.setAttribute('aria-label', 'New tab'); add.onclick = () => send({ t: 'newtab' });
   nav.append(add);
-  const a = m.tabs[m.active]; if (a) { document.title = a.title || 'Remote Browser'; if (document.activeElement !== url) url.value = a.url === 'about:blank' ? '' : a.url; }
+  const a = m.tabs[m.active]; if (a) { document.title = a.title || 'Ryd'; if (document.activeElement !== url) url.value = a.url === 'about:blank' ? '' : a.url; }
 }
 $('bar').onsubmit = (e) => { e.preventDefault(); send({ t: 'go', url: url.value }); c.focus(); };
 $('back').onclick = () => send({ t: 'back' }); $('fwd').onclick = () => send({ t: 'fwd' }); $('reload').onclick = () => send({ t: 'reload' });
