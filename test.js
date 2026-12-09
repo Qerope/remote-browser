@@ -52,6 +52,10 @@ test('auth gates everything that matters', async (t) => {
   for (let i = 0; i < 50; i++) { try { await req('GET', '/style.css'); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
   assert.match((await req('GET', '/')).d, /type="password"/);
   assert.equal((await req('GET', '/app.js')).res.statusCode, 401);
+  const font = await req('GET', '/fonts/lp-text.woff2');
+  assert.equal(font.res.statusCode, 200, 'the login page needs the fonts');
+  assert.equal(font.res.headers['content-type'], 'font/woff2');
+  assert.equal((await req('GET', '/fonts/../server.js')).res.statusCode, 404);
   assert.equal((await req('POST', '/login', { body: 'password=nope&code=000000' })).res.statusCode, 401);
   assert.equal((await req('POST', '/login', { body: 'password=correct-horse-battery&code=000000' })).res.statusCode, 401, 'right password, wrong code');
   const code = totp(SECRET);

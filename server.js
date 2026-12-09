@@ -62,9 +62,10 @@ const signinFor = (req) => (PYD_SIGNIN && HOSTS.has(req.headers.host) ? PYD_SIGN
 const loginPage = (req) => pub('login.html').toString().replace('<!--pyd-->', PYD_SIGNIN ? `<a class="pyd" href="${esc(signinFor(req))}">Sign in with Pyd</a>` : '');
 const pub = (f) => fs.readFileSync(new URL('./public/' + f, import.meta.url));
 const FILES = { '/app.js': ['app.js', 'text/javascript', true], '/vnc.js': ['vnc.js', 'text/javascript', true], '/scripts.js': ['scripts.js', 'text/javascript', true], '/scripts.html': ['scripts.html', 'text/html', true], '/vnc.html': ['vnc.html', 'text/html', true], '/style.css': ['style.css', 'text/css', false] };
+for (const f of fs.readdirSync(new URL('./public/fonts/', import.meta.url))) if (f.endsWith('.woff2')) FILES['/fonts/' + f] = ['fonts/' + f, 'font/woff2', false];
 const NOVNC = new URL('./node_modules/@novnc/novnc/', import.meta.url).pathname.replace(/\/$/, '');
 const HEAD = {
-  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'" + (PYD_URL ? `; report-uri ${PYD_URL}/v1/csp-report` : ''),
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'" + (PYD_URL ? `; report-uri ${PYD_URL}/v1/csp-report` : ''),
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'cache-control': 'no-store',
 };
 
@@ -170,6 +171,7 @@ const server = http.createServer(async (req, res) => {
   if (url === '/api/vnc') return authed(req) ? send(200, JSON.stringify(VNCS.map((v) => v.name)), 'application/json') : send(401, 'unauthorized', 'text/plain');
   if (!f) return send(404, 'not found', 'text/plain');
   if (f[2] && !authed(req)) return send(401, 'unauthorized', 'text/plain');
+  if (f[1] === 'font/woff2') return send(200, pub(f[0]), f[1], { 'cache-control': 'public, max-age=604800' });
   send(200, pub(f[0]), f[1] + '; charset=utf-8');
 });
 
