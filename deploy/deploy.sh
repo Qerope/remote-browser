@@ -3,7 +3,7 @@
 # First-time setup (user, service, env, nginx, browsers) stays in install.sh, run on the server.
 #   deploy/deploy.sh            # tests, upload, restart, check
 set -euo pipefail
-HOST=${HOST:-ubuntu@204.216.106.35}
+HOST=${HOST:-qerope}
 cd "$(dirname "$0")/.."
 npm test --silent >/dev/null || { echo "Tests failed; nothing deployed." >&2; exit 1; }
 FILES=(server.js url.js totp.js userscripts.js package.json package-lock.json public)
