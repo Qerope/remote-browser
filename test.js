@@ -120,7 +120,9 @@ test('Pyd sign-in and sessions that survive a restart', async (t) => {
   assert.equal((await req('GET', '/apps/a/x', { 'x-rb-proxy': 'k'.repeat(40) })).res.statusCode, 401, 'the key is not a way in to rb');
   p.kill(); await new Promise((r) => p.once('exit', r));
   const SIGNIN = 'https://qerope.me/pyd/sso?h=rb.qerope.me&p=/';
-  p = start({ RB_PYD_SIGNIN: SIGNIN, RB_PASSWORD: '', RB_TOTP_SECRET: '' }); await up();
+  p = start({ RB_PYD_SIGNIN: SIGNIN, RB_PASSWORD: '', RB_TOTP_SECRET: '', RB_HOSTS: 'rb.qerope.me,ryd.qerope.me' }); await up();
+  assert.equal((await req('GET', '/', { host: 'ryd.qerope.me' })).res.headers.location, 'https://qerope.me/pyd/sso?h=ryd.qerope.me&p=/', 'each listed host signs in for itself');
+  assert.equal((await req('GET', '/', { host: 'evil.example' })).res.headers.location, SIGNIN, 'an unlisted host gets the configured sign-in');
   const home = await req('GET', '/');
   assert.equal(home.res.statusCode, 303); assert.equal(home.res.headers.location, SIGNIN, 'Pyd only: straight to the Pyd sign-in');
   assert.equal((await req('POST', '/login', { 'content-type': 'application/x-www-form-urlencoded' }, 'password=x&code=1')).res.statusCode, 404, 'no password login');

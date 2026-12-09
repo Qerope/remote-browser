@@ -55,7 +55,11 @@ const PYD_ONLY = !!PYD_SIGNIN && !PASSWORD;
 if (!PYD_ONLY && (PASSWORD.length < 12 || !/^[A-Z2-7]{16,}$/i.test(TOTP))) { console.error('Set RB_PYD_SIGNIN (Pyd sign-in only), or RB_PASSWORD (12+ chars) and RB_TOTP_SECRET (base32, 16+ chars)'); process.exit(1); }
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest();
-const loginPage = () => pub('login.html').toString().replace('<!--pyd-->', PYD_SIGNIN ? `<a class="pyd" href="${esc(PYD_SIGNIN)}">Sign in with Pyd</a>` : '');
+// rb can answer on more than one name (RB_HOSTS, e.g. rb.qerope.me,ryd.qerope.me): each signs in for itself, so the
+// Pyd cookie lands on the host the user is on. Hosts outside the list get RB_PYD_SIGNIN unchanged.
+const HOSTS = new Set((process.env.RB_HOSTS || '').split(',').map((h) => h.trim()).filter(Boolean));
+const signinFor = (req) => (PYD_SIGNIN && HOSTS.has(req.headers.host) ? PYD_SIGNIN.replace(/([?&]h=)[^&]*/, `$1${encodeURIComponent(req.headers.host)}`) : PYD_SIGNIN);
+const loginPage = (req) => pub('login.html').toString().replace('<!--pyd-->', PYD_SIGNIN ? `<a class="pyd" href="${esc(signinFor(req))}">Sign in with Pyd</a>` : '');
 const pub = (f) => fs.readFileSync(new URL('./public/' + f, import.meta.url));
 const FILES = { '/app.js': ['app.js', 'text/javascript', true], '/vnc.js': ['vnc.js', 'text/javascript', true], '/scripts.js': ['scripts.js', 'text/javascript', true], '/scripts.html': ['scripts.html', 'text/html', true], '/vnc.html': ['vnc.html', 'text/html', true], '/style.css': ['style.css', 'text/css', false] };
 const NOVNC = new URL('./node_modules/@novnc/novnc/', import.meta.url).pathname.replace(/\/$/, '');
@@ -114,7 +118,7 @@ const server = http.createServer(async (req, res) => {
     const form = new URLSearchParams(body);
     if (!(same(form.get('password') ?? '', PASSWORD) && codeOk((form.get('code') ?? '').replace(/\s/g, '')))) {
       fails.set(ip, [...recent, now]); if (fails.size > 1000) fails.clear();
-      return send(401, loginPage().replace('<!--err-->', '<p>Wrong password or code.</p>'));
+      return send(401, loginPage(req).replace('<!--err-->', '<p>Wrong password or code.</p>'));
     }
     const token = crypto.randomBytes(32).toString('hex');
     for (const [h, exp] of sessions) if (exp < now) sessions.delete(h);
@@ -155,7 +159,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method !== 'GET') return send(405, '');
   if (url === '/') return authed(req) ? send(200, pub('index.html').toString().replace('<!--links-->', LINKS))
-    : PYD_ONLY ? send(303, '', 'text/plain', { location: PYD_SIGNIN }) : send(200, loginPage());
+    : PYD_ONLY ? send(303, '', 'text/plain', { location: signinFor(req) }) : send(200, loginPage(req));
   if (url.startsWith('/novnc/')) { // noVNC library files only
     const f = path.join(NOVNC, url.slice(7));
     if (!authed(req) || !/^(core|vendor)\//.test(path.relative(NOVNC, f)) || !f.endsWith('.js') || !fs.existsSync(f)) return send(404, 'not found', 'text/plain');
