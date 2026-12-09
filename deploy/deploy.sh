@@ -20,9 +20,9 @@ chown -R root:root $D; chmod -R go+rX $D
 systemctl restart remote-browser
 for i in $(seq 1 20); do
   code=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /run/remote-browser/sock http://rb/ || true)
-  [[ "$code" =~ ^(200|302)$ ]] && break; sleep 1
+  [[ "$code" =~ ^(200|302|303)$ ]] && break; sleep 1
 done
-if [[ ! "$code" =~ ^(200|302)$ ]]; then
+if [[ ! "$code" =~ ^(200|302|303)$ ]]; then
   echo "rb didn't come up ($code); rolling back to $B" >&2
   cp -a "$B"/. $D/; [[ -n "$deps" ]] && (cd $D && npm ci --omit=dev --silent); systemctl restart remote-browser; exit 1
 fi
