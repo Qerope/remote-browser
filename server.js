@@ -95,21 +95,26 @@ const authed = (req) => {
   return !!t && (sessions.get(sha(t).toString('hex')) ?? 0) > Date.now();
 };
 
-// Bearer: a Pyd app or Qued token, for Qued's bridge on the user's machine (/api/read, /api/watches). Pyd checks it,
-// with the caller's address so its lockout counts against them. shortcut: answers are kept 5 minutes, so a revoked
-// token works that much longer; drop the cache if that matters.
-const PYD_ME = process.env.RB_PYD_ME || 'http://127.0.0.1:8771/v1/me';
+// Bearer: a Pyd app or Qued token, for Qued's bridge on the user's machine (/api/read, /api/watches). Pyd checks it
+// over its public address (this service can't reach loopback). Pyd locks an address out after 10 failures within 15
+// minutes, and to Pyd every check comes from this server, so at most 3 unknown tokens are asked about per 15 minutes.
+// shortcut: answers are kept 5 minutes, so a revoked token works that much longer; drop the cache if that matters.
+const PYD_ME = process.env.RB_PYD_ME || (PYD_URL ? PYD_URL + '/v1/me' : '');
 const bearers = new Map();
+let misses = [];
 async function bearerOk(req) {
   const t = /^Bearer ([A-Za-z0-9_-]{32,200})$/.exec(req.headers.authorization || '')?.[1];
-  if (!t || !PYD_SIGNIN) return false;
-  const k = sha(t).toString('hex'), c = bearers.get(k);
-  if (c && c.until > Date.now()) return c.ok;
-  const r = await fetch(PYD_ME, { headers: { authorization: `Bearer ${t}`, 'x-real-ip': req.headers['x-real-ip'] || 'local' }, signal: AbortSignal.timeout(5000) }).catch(() => null);
-  if (!r || r.status === 429 || r.status >= 500) return false; // Pyd down or the caller locked out: not cached
+  if (!t || !PYD_SIGNIN || !PYD_ME) return false;
+  const k = sha(t).toString('hex'), c = bearers.get(k), now = Date.now();
+  if (c && c.until > now) return c.ok;
+  misses = misses.filter((x) => now - x < 900_000);
+  if (misses.length >= 3) return false;
+  const r = await fetch(PYD_ME, { headers: { authorization: `Bearer ${t}` }, signal: AbortSignal.timeout(5000) }).catch(() => null);
+  if (!r || r.status === 429 || r.status >= 500) return false; // Pyd down or locked: not cached
   const kind = r.ok ? (await r.json().catch(() => ({})))?.device?.kind : null, ok = kind === 'app' || kind === 'qued';
+  if (!r.ok) misses.push(now);
   if (bearers.size > 1000) bearers.clear();
-  bearers.set(k, { ok, until: Date.now() + 300_000 });
+  bearers.set(k, { ok, until: now + 300_000 });
   return ok;
 }
 

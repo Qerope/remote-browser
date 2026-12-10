@@ -100,7 +100,7 @@ test('page watches: background tab, change notice through Pyd, browser closed ag
   const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: String(port), RB_PASSWORD: 'pw-pw-pw-pw-pw-pw', RB_TOTP_SECRET: SECRET,
     RB_PROFILE: path.join(dir, 'profile'), RB_SCRIPTS: dir, STATE_DIRECTORY: dir, RB_IDLE_RESTART_MIN: '0.05',
     RB_PYD_URL: `http://127.0.0.1:${pyd.address().port}`, RB_PYD_NOTIFY_TOKEN: 'notify-token',
-    RB_PYD_SIGNIN: 'http://pyd.test/sso', RB_PYD_ME: `http://127.0.0.1:${pyd.address().port}/v1/me` } });
+    RB_PYD_SIGNIN: 'http://pyd.test/sso' } });
   p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
   t.after(() => { p.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${port}`;
@@ -154,6 +154,10 @@ test('page watches: background tab, change notice through Pyd, browser closed ag
   assert.equal((await fetch(base + '/api/read', { method: 'POST', headers: { ...Q, 'content-type': 'application/json' }, body: '{}' })).status, 400, 'needs the X-RB header');
   assert.equal((await fetch(base + '/api/watches', { headers: Q })).status, 200);
   assert.equal(meCalls, 3, 'one Pyd check per token');
+  assert.equal((await read({ authorization: 'Bearer ' + 'y'.repeat(40) })).status, 401);
+  assert.equal((await read({ authorization: 'Bearer ' + 'w'.repeat(40) })).status, 401);
+  assert.equal((await read({ authorization: 'Bearer ' + 'v'.repeat(40) })).status, 401);
+  assert.equal(meCalls, 5, 'no more than 3 unknown tokens checked per 15 minutes'); // x, y, w asked; v not
   await until(() => chromes() === 0, 10_000);
   // the next viewer still gets its tab back
   const ws2 = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie } }), meta2 = [];
