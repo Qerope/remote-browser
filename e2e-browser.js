@@ -86,14 +86,21 @@ test('page watches: background tab, change notice through Pyd, browser closed ag
   await new Promise((r) => site.listen(0, '127.0.0.1', r)); t.after(() => site.close());
   const sitebase = `http://127.0.0.1:${site.address().port}`;
   const notes = [];
-  const pyd = http.createServer((q, r) => { let b = ''; q.on('data', (c) => (b += c)).on('end', () => { notes.push({ auth: q.headers.authorization, path: q.url, ...JSON.parse(b) }); r.end('{"ok":true}'); }); });
+  let meCalls = 0;
+  const pyd = http.createServer((q, r) => { let b = ''; q.on('data', (c) => (b += c)).on('end', () => {
+    if (q.url === '/v1/me') { // Qued token q…, Lyd token l…, anything else unknown
+      meCalls++; const kind = { q: 'qued', l: 'lyd' }[q.headers.authorization?.[7]];
+      r.writeHead(kind ? 200 : 401); return r.end(JSON.stringify(kind ? { device: { kind } } : {}));
+    }
+    notes.push({ auth: q.headers.authorization, path: q.url, ...JSON.parse(b) }); r.end('{"ok":true}'); }); });
   await new Promise((r) => pyd.listen(0, '127.0.0.1', r)); t.after(() => pyd.close());
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-e2e-')), port = 20001 + (process.pid % 20000);
   let out = '';
   const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: String(port), RB_PASSWORD: 'pw-pw-pw-pw-pw-pw', RB_TOTP_SECRET: SECRET,
     RB_PROFILE: path.join(dir, 'profile'), RB_SCRIPTS: dir, STATE_DIRECTORY: dir, RB_IDLE_RESTART_MIN: '0.05',
-    RB_PYD_URL: `http://127.0.0.1:${pyd.address().port}`, RB_PYD_NOTIFY_TOKEN: 'notify-token' } });
+    RB_PYD_URL: `http://127.0.0.1:${pyd.address().port}`, RB_PYD_NOTIFY_TOKEN: 'notify-token',
+    RB_PYD_SIGNIN: 'http://pyd.test/sso', RB_PYD_ME: `http://127.0.0.1:${pyd.address().port}/v1/me` } });
   p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
   t.after(() => { p.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${port}`;
@@ -134,6 +141,19 @@ test('page watches: background tab, change notice through Pyd, browser closed ag
   ws.close(); await until(() => /idle restart: browser closed after .* 1 tabs kept/.test(out), 20_000);
   await until(() => chromes() === 0);
   assert.equal((await check()).ok, true);
+  await until(() => chromes() === 0, 10_000);
+  // Qued: a page as this browser sees it, with a Pyd token; Lyd and unknown tokens are refused; Pyd is asked once a token
+  const Q = { authorization: 'Bearer ' + 'q'.repeat(40) };
+  const read = (h, body = { url: sitebase + '/watched', selector: '#v' }) => fetch(base + '/api/read', { method: 'POST', headers: { 'x-rb': '1', 'content-type': 'application/json', ...h }, body: JSON.stringify(body) });
+  assert.deepEqual(await (await read(Q)).json(), { text: 'Price: 8' });
+  assert.equal((await read({ authorization: 'Bearer ' + 'l'.repeat(40) })).status, 401);
+  assert.equal((await read({ authorization: 'Bearer ' + 'x'.repeat(40) })).status, 401);
+  assert.equal((await read({})).status, 401);
+  assert.equal((await read({ cookie })).status, 200);
+  assert.equal((await read(Q, { url: 'file:///etc/passwd' })).status, 400);
+  assert.equal((await fetch(base + '/api/read', { method: 'POST', headers: { ...Q, 'content-type': 'application/json' }, body: '{}' })).status, 400, 'needs the X-RB header');
+  assert.equal((await fetch(base + '/api/watches', { headers: Q })).status, 200);
+  assert.equal(meCalls, 3, 'one Pyd check per token');
   await until(() => chromes() === 0, 10_000);
   // the next viewer still gets its tab back
   const ws2 = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie } }), meta2 = [];

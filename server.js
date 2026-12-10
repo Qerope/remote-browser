@@ -95,6 +95,24 @@ const authed = (req) => {
   return !!t && (sessions.get(sha(t).toString('hex')) ?? 0) > Date.now();
 };
 
+// Bearer: a Pyd app or Qued token, for Qued's bridge on the user's machine (/api/read, /api/watches). Pyd checks it,
+// with the caller's address so its lockout counts against them. shortcut: answers are kept 5 minutes, so a revoked
+// token works that much longer; drop the cache if that matters.
+const PYD_ME = process.env.RB_PYD_ME || 'http://127.0.0.1:8771/v1/me';
+const bearers = new Map();
+async function bearerOk(req) {
+  const t = /^Bearer ([A-Za-z0-9_-]{32,200})$/.exec(req.headers.authorization || '')?.[1];
+  if (!t || !PYD_SIGNIN) return false;
+  const k = sha(t).toString('hex'), c = bearers.get(k);
+  if (c && c.until > Date.now()) return c.ok;
+  const r = await fetch(PYD_ME, { headers: { authorization: `Bearer ${t}`, 'x-real-ip': req.headers['x-real-ip'] || 'local' }, signal: AbortSignal.timeout(5000) }).catch(() => null);
+  if (!r || r.status === 429 || r.status >= 500) return false; // Pyd down or the caller locked out: not cached
+  const kind = r.ok ? (await r.json().catch(() => ({})))?.device?.kind : null, ok = kind === 'app' || kind === 'qued';
+  if (bearers.size > 1000) bearers.clear();
+  bearers.set(k, { ok, until: Date.now() + 300_000 });
+  return ok;
+}
+
 function appFor(reqUrl) {
   const m = /^\/apps\/([a-z0-9-]+)(\/.*)?$/s.exec(reqUrl), a = m && APPS.get(m[1]);
   return a && { ...a, slug: m[1], rest: m[2] || '', base: a.url.pathname.replace(/\/$/, '') }; // an app URL may carry a path: Name=https://host:port/sub
@@ -171,8 +189,17 @@ const server = http.createServer(async (req, res) => {
     applyAll();
     return send(204, '', 'text/plain');
   }
+  if (url === '/api/read') { // a page as this browser sees it (signed in), as text: for Qued
+    if (!authed(req) && !(await bearerOk(req))) return send(401, 'unauthorized', 'text/plain');
+    if (req.method !== 'POST' || req.headers['x-rb'] !== '1' || req.headers['content-type'] !== 'application/json') return send(400, 'bad request', 'text/plain');
+    let b = ''; for await (const c of req) if ((b += c).length > 10_000) return send(413, 'too large', 'text/plain');
+    let v; try { v = watch.validate({ ...JSON.parse(b), minutes: watch.MIN_MINUTES }); } catch { v = 'bad body'; }
+    if (typeof v === 'string') return send(400, v, 'text/plain');
+    try { return send(200, JSON.stringify({ text: (await inQueue(() => inBackground((p) => watch.read(p, v)))).slice(0, 200_000) }), 'application/json'); }
+    catch (e) { return send(502, JSON.stringify({ error: e.message.split('\n')[0] }), 'application/json'); }
+  }
   if (url.startsWith('/api/watches')) {
-    if (!authed(req)) return send(401, 'unauthorized', 'text/plain');
+    if (!authed(req) && !(await bearerOk(req))) return send(401, 'unauthorized', 'text/plain');
     const [, id, action] = /^\/api\/watches\/?([a-z0-9]{0,20})\/?(check)?$/.exec(url) || [];
     if (id === undefined) return send(404, 'not found', 'text/plain');
     if (req.method === 'GET' && !id) return send(200, JSON.stringify(watches.map(({ text, hash, ...w }) => ({ ...w, preview: (text || '').slice(0, 400) }))), 'application/json');
@@ -498,27 +525,33 @@ async function onConnect(ws) {
 const WATCHES = path.join(STATE, 'watches.json');
 const watches = watch.load(WATCHES);
 let checking = 0, watchQ = Promise.resolve();
-const runSoon = (w) => (watchQ = watchQ.then(() => runWatch(w), () => runWatch(w)));
-async function runWatch(w) {
-  if (!watches.includes(w)) return { error: 'deleted' };
+const inQueue = (fn) => (watchQ = watchQ.then(fn, fn)); // background pages open one at a time
+const runSoon = (w) => inQueue(() => runWatch(w));
+// fn(page) on a page the viewer doesn't see. A browser started only for this is closed again afterwards.
+async function inBackground(fn) {
   checking++;
   const wasOpen = !!ctxP;
-  let text = null, error = '';
   try {
     const ctx = await getCtx({ quiet: true });
     quietNext = 1;
-    let p; try { p = await ctx.newPage(); } finally { quietNext = 0; } // checks run one at a time
+    let p; try { p = await ctx.newPage(); } finally { quietNext = 0; }
     bg.add(p);
-    try { text = await watch.read(p, w); } finally { await p.close().catch(() => {}); }
-  } catch (e) { error = e.message.split('\n')[0]; }
-  finally { checking--; }
+    try { return await fn(p); } finally { await p.close().catch(() => {}); }
+  } finally {
+    checking--;
+    if (!wasOpen && !viewer && !downloading && !checking) {
+      const ctx = await ctxP?.catch(() => null);
+      if (ctx && !viewer) { await exportCookies(ctx); await ctx.close().catch(() => {}); }
+    }
+  }
+}
+async function runWatch(w) {
+  if (!watches.includes(w)) return { error: 'deleted' };
+  let text = null, error = '';
+  try { text = await inBackground((p) => watch.read(p, w)); } catch (e) { error = e.message.split('\n')[0]; }
   const note = watch.record(w, text, error, Date.now());
   watch.save(WATCHES, watches);
   await watch.notify(PYD_URL, NOTIFY_TOKEN, note).catch((e) => console.error('watch notify:', e.message));
-  if (!wasOpen && !viewer && !downloading && !checking) { // started only for this check: close it again
-    const ctx = await ctxP?.catch(() => null);
-    if (ctx && !viewer) { await exportCookies(ctx); await ctx.close().catch(() => {}); }
-  }
   return { ok: !error, error, changed: !!note && text !== null };
 }
 const queued = new Set();
