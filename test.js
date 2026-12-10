@@ -9,6 +9,7 @@ import { normUrl } from './url.js';
 import { totp } from './totp.js';
 import { toRegex, build } from './userscripts.js';
 import fs from 'node:fs';
+import * as watch from './watch.js';
 
 const SECRET = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
 
@@ -136,4 +137,29 @@ test('Pyd sign-in and sessions that survive a restart', async (t) => {
   p.kill(); await new Promise((r) => p.once('exit', r));
   const bad = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: '', RB_TOTP_SECRET: '', RB_PYD_SIGNIN: '', STATE_DIRECTORY: state } });
   assert.equal(await new Promise((r) => bad.once('exit', r)), 1, 'refuses to start with no way to sign in');
+});
+
+test('page watches: validation, change detection, failure notice, summary', () => {
+  assert.equal(typeof watch.validate({ url: 'file:///etc/passwd', minutes: 60 }), 'string');
+  assert.equal(typeof watch.validate({ url: 'https://a.com', minutes: 1 }), 'string');
+  assert.equal(typeof watch.validate({ url: 'not a url', minutes: 60 }), 'string');
+  const v = watch.validate({ url: 'https://shop.example/item', minutes: '15', selector: ' .price ' });
+  assert.deepEqual(v, { name: 'shop.example', url: 'https://shop.example/item', selector: '.price', minutes: 15 });
+  assert.equal(watch.tidy('  a \t b \n\n  c  '), 'a b\nc');
+  const w = { ...v, id: 'x', checked: 0 };
+  assert.ok(watch.due(w, Date.now()) && !watch.due({ ...w, checked: Date.now() }, Date.now()));
+  assert.equal(watch.record(w, 'Price: 10', '', 1), null, 'the first check only sets the baseline');
+  assert.equal(watch.record(w, 'Price: 10', '', 2), null);
+  const n = watch.record(w, 'Price: 8', '', 3);
+  assert.equal(n.title, 'shop.example changed'); assert.match(n.body, /^Price: 8\nhttps:\/\/shop\.example\/item$/);
+  assert.equal(w.changed, 3);
+  assert.equal(watch.record(w, null, 'timeout', 4), null); assert.equal(watch.record(w, null, 'timeout', 5), null);
+  assert.equal(watch.record(w, null, 'timeout', 6).title, 'shop.example: the watch keeps failing');
+  assert.equal(watch.record(w, null, 'timeout', 7), null, 'said once');
+  assert.equal(watch.record(w, 'Price: 8', '', 8), null, 'recovering with the same text is no change'); assert.equal(w.fails, 0);
+  assert.equal(watch.summary('a\nb', 'a'), '1 line removed');
+  assert.equal(watch.summary('a', 'a\n1\n2\n3\n4\n5'), '1\n2\n3\n… 2 more');
+  const f = path.join(os.tmpdir(), `rb-watches-${process.pid}.json`);
+  assert.deepEqual(watch.load(f), []); watch.save(f, [w]); assert.equal(watch.load(f)[0].hash, w.hash);
+  assert.equal(fs.statSync(f).mode & 0o777, 0o600); fs.rmSync(f);
 });

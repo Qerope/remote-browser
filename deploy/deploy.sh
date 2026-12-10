@@ -6,15 +6,15 @@ set -euo pipefail
 HOST=${HOST:-qerope}
 cd "$(dirname "$0")/.."
 npm test --silent >/dev/null || { echo "Tests failed; nothing deployed." >&2; exit 1; }
-FILES=(server.js url.js totp.js userscripts.js package.json package-lock.json public)
+FILES=(server.js url.js totp.js userscripts.js watch.js package.json package-lock.json public)
 rsync -az --delete --exclude .DS_Store "${FILES[@]}" "$HOST:/tmp/rb-src/"
 ssh "$HOST" 'sudo bash -s' <<'REMOTE'
 set -euo pipefail
 D=/opt/remote-browser; B=/var/backups/remote-browser/$(date +%Y%m%d-%H%M%S)
-mkdir -p "$B"; cp -a $D/{server.js,url.js,totp.js,userscripts.js,package.json,package-lock.json,public} "$B"/
+mkdir -p "$B"; for f in server.js url.js totp.js userscripts.js watch.js package.json package-lock.json public; do [[ -e $D/$f ]] && cp -a $D/$f "$B"/; done
 deps=$(cmp -s /tmp/rb-src/package-lock.json $D/package-lock.json || echo yes)
 rsync -a --delete /tmp/rb-src/public/ $D/public/
-cp /tmp/rb-src/{server.js,url.js,totp.js,userscripts.js,package.json,package-lock.json} $D/
+cp /tmp/rb-src/{server.js,url.js,totp.js,userscripts.js,watch.js,package.json,package-lock.json} $D/
 [[ -n "$deps" ]] && (cd $D && npm ci --omit=dev --silent)
 chown -R root:root $D; chmod -R go+rX $D
 systemctl restart remote-browser

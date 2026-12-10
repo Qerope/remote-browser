@@ -12,6 +12,7 @@ import { WebSocketServer } from 'ws';
 import { normUrl } from './url.js';
 import { totp } from './totp.js';
 import { build } from './userscripts.js';
+import * as watch from './watch.js';
 
 const LISTEN = process.env.RB_LISTEN || '/run/remote-browser/sock'; // unix path, or a port on 127.0.0.1
 const PROFILE = process.env.RB_PROFILE || './profile';
@@ -48,6 +49,7 @@ const APP_KEY = process.env.RB_APP_KEY || ''; // sent to apps as X-RB-Proxy: the
 // Downloads (optional): each finished download is uploaded to Pyd under Downloads/ with a token that can only add files there.
 const PYD_URL = (process.env.RB_PYD_URL || '').replace(/\/$/, ''), DROP_TOKEN = process.env.RB_PYD_DROP_TOKEN || '';
 const DOWNLOADS = !!(PYD_URL && DROP_TOKEN);
+const NOTIFY_TOKEN = process.env.RB_PYD_NOTIFY_TOKEN || ''; // a Pyd `cli` token: page watches notify through it
 const MAX_PICK = 50 << 20; // Playwright's limit for files handed over in memory
 const MAX_DOWNLOAD = 95 << 20; // Cloudflare refuses request bodies over 100 MB
 const STATE = process.env.STATE_DIRECTORY || '.'; // systemd StateDirectory
@@ -63,7 +65,7 @@ const HOSTS = new Set((process.env.RB_HOSTS || '').split(',').map((h) => h.trim(
 const signinFor = (req) => (PYD_SIGNIN && HOSTS.has(req.headers.host) ? PYD_SIGNIN.replace(/([?&]h=)[^&]*/, `$1${encodeURIComponent(req.headers.host)}`) : PYD_SIGNIN);
 const loginPage = (req) => pub('login.html').toString().replace('<!--pyd-->', PYD_SIGNIN ? `<a class="pyd" href="${esc(signinFor(req))}">Sign in with Pyd</a>` : '');
 const pub = (f) => fs.readFileSync(new URL('./public/' + f, import.meta.url));
-const FILES = { '/app.js': ['app.js', 'text/javascript', true], '/vnc.js': ['vnc.js', 'text/javascript', true], '/scripts.js': ['scripts.js', 'text/javascript', true], '/scripts.html': ['scripts.html', 'text/html', true], '/vnc.html': ['vnc.html', 'text/html', true], '/style.css': ['style.css', 'text/css', false] };
+const FILES = { '/watches.html': ['watches.html', 'text/html', true], '/watches.js': ['watches.js', 'text/javascript', true], '/app.js': ['app.js', 'text/javascript', true], '/vnc.js': ['vnc.js', 'text/javascript', true], '/scripts.js': ['scripts.js', 'text/javascript', true], '/scripts.html': ['scripts.html', 'text/html', true], '/vnc.html': ['vnc.html', 'text/html', true], '/style.css': ['style.css', 'text/css', false] };
 for (const f of fs.readdirSync(new URL('./public/fonts/', import.meta.url))) if (f.endsWith('.woff2')) FILES['/fonts/' + f] = ['fonts/' + f, 'font/woff2', false];
 const NOVNC = new URL('./node_modules/@novnc/novnc/', import.meta.url).pathname.replace(/\/$/, '');
 const HEAD = {
@@ -169,6 +171,30 @@ const server = http.createServer(async (req, res) => {
     applyAll();
     return send(204, '', 'text/plain');
   }
+  if (url.startsWith('/api/watches')) {
+    if (!authed(req)) return send(401, 'unauthorized', 'text/plain');
+    const [, id, action] = /^\/api\/watches\/?([a-z0-9]{0,20})\/?(check)?$/.exec(url) || [];
+    if (id === undefined) return send(404, 'not found', 'text/plain');
+    if (req.method === 'GET' && !id) return send(200, JSON.stringify(watches.map(({ text, hash, ...w }) => ({ ...w, preview: (text || '').slice(0, 400) }))), 'application/json');
+    if (!id || req.headers['x-rb'] !== '1') return send(400, 'bad request', 'text/plain');
+    const i = watches.findIndex((w) => w.id === id);
+    if (req.method === 'PUT') {
+      if (req.headers['content-type'] !== 'application/json') return send(415, '', 'text/plain');
+      let b = ''; for await (const c of req) if ((b += c).length > 10_000) return send(413, 'too large', 'text/plain');
+      let v; try { v = watch.validate(JSON.parse(b)); } catch { v = 'bad body'; }
+      if (typeof v === 'string') return send(400, v, 'text/plain');
+      const old = watches[i], same = old && old.url === v.url && old.selector === v.selector;
+      const w = { ...(same ? old : { checked: 0 }), ...v, id, paused: false };
+      if (i < 0) watches.push(w); else watches[i] = w;
+      watch.save(WATCHES, watches);
+      if (!same) runSoon(w);
+      return send(204, '', 'text/plain');
+    }
+    if (i < 0) return send(404, 'not found', 'text/plain');
+    if (req.method === 'DELETE') { watches.splice(i, 1); watch.save(WATCHES, watches); return send(204, '', 'text/plain'); }
+    if (req.method === 'POST' && action) { const r = await runSoon(watches[i]); return send(200, JSON.stringify(r), 'application/json'); }
+    return send(405, '', 'text/plain');
+  }
   if (req.method !== 'GET') return send(405, '');
   if (url === '/') return authed(req) ? send(200, pub('index.html').toString().replace('<!--links-->', LINKS))
     : PYD_ONLY ? send(303, '', 'text/plain', { location: signinFor(req) }) : send(200, loginPage(req));
@@ -188,6 +214,8 @@ const server = http.createServer(async (req, res) => {
 
 // ---- browser: one persistent profile, one viewer at a time ----
 let ctxP, viewer = null;
+const bg = new WeakSet(); let quietNext = 0; // watch tabs: never shown, listed or remembered
+const shown = (ctx) => ctx.pages().filter((p) => !bg.has(p));
 const listScripts = () => (fs.existsSync(SCRIPTS) ? fs.readdirSync(SCRIPTS) : []).filter((n) => n.endsWith('.user.js')).sort()
   .map((name) => ({ name, code: fs.readFileSync(path.join(SCRIPTS, name), 'utf8') }));
 const hooks = new WeakMap(); // page -> { cdp, ids } for registered userscripts
@@ -207,7 +235,7 @@ async function applyScripts(p) {
 const applyAll = () => ctxP?.then((ctx) => ctx.pages().forEach((p) => applyScripts(p).catch(() => {}))); // takes effect on the next page load
 // Headless Chromium announces itself as 'HeadlessChrome' in its user agent, which is what bot checks look for.
 const chromeMajor = () => { try { return /(\d+)\./.exec(execFileSync(chromium.executablePath(), ['--version']))[1]; } catch {} };
-function getCtx() {
+function getCtx({ quiet = false } = {}) {
   const major = chromeMajor();
   return (ctxP ??= chromium.launchPersistentContext(PROFILE, {
     // Full Chromium in new-headless mode and without automation flags, so sites see an ordinary browser (fewer captchas).
@@ -221,14 +249,16 @@ function getCtx() {
     const tick = setInterval(() => exportCookies(ctx), 30 * 60_000);
     ctx.on('close', () => { ctxP = undefined; clearInterval(tick); });
     ctx.pages().forEach(wire);
-    ctx.on('page', (p) => { wire(p); if (viewer) attach(viewer, p); });
-    if (reopen?.length) { // the tabs that were open before an idle restart
-      const [first, ...rest] = reopen; reopen = null;
-      await (ctx.pages()[0] ?? await ctx.newPage()).goto(first, { waitUntil: 'commit' }).catch(() => {});
-      for (const u of rest) (await ctx.newPage()).goto(u, { waitUntil: 'commit' }).catch(() => {});
-    }
+    ctx.on('page', (p) => { if (quietNext > 0) { quietNext--; bg.add(p); return; } wire(p); if (viewer) attach(viewer, p); });
+    if (!quiet) await restoreTabs(ctx);
     return ctx;
   }, (e) => { ctxP = undefined; throw e; }));
+}
+async function restoreTabs(ctx) { // the tabs that were open before an idle restart
+  if (!reopen?.length) return;
+  const [first, ...rest] = reopen; reopen = null;
+  await (shown(ctx)[0] ?? await ctx.newPage()).goto(first, { waitUntil: 'commit' }).catch(() => {});
+  for (const u of rest) (await ctx.newPage()).goto(u, { waitUntil: 'commit' }).catch(() => {});
 }
 // Runs in every page before its own scripts. The page can't tell the difference: its writes still succeed.
 const CLIP_HOOK = `(() => {
@@ -252,9 +282,9 @@ function idleRestart() {
   if (!IDLE_RESTART) return;
   idleT = setTimeout(async () => {
     if (viewer || !ctxP) return;
-    if (downloading) return idleRestart();
+    if (downloading || checking) return idleRestart();
     const ctx = await ctxP.catch(() => null); if (!ctx || viewer) return;
-    const urls = ctx.pages().map((p) => p.url()).filter((u) => /^https?:/.test(u));
+    const urls = shown(ctx).map((p) => p.url()).filter((u) => /^https?:/.test(u));
     const used = () => os.totalmem() - os.freemem(), before = used();
     await exportCookies(ctx);
     await ctx.close().catch(() => {});
@@ -314,13 +344,13 @@ function wire(p) {
   p.on('domcontentloaded', upd); p.on('framenavigated', upd); p.on('load', upd);
   p.on('close', async () => {
     if (viewer?.page !== p) return upd();
-    const ctx = await getCtx(); const pages = ctx.pages();
+    const ctx = await getCtx(); const pages = shown(ctx);
     attach(viewer, pages.at(-1) ?? await ctx.newPage()).catch(() => {});
   });
 }
 const sendJson = (v, o) => v.ws.readyState === 1 && v.ws.send(JSON.stringify(o));
 async function tabs(v) {
-  const pages = (await getCtx()).pages();
+  const pages = shown(await getCtx());
   sendJson(v, { t: 'tabs', active: pages.indexOf(v.page), tabs: await Promise.all(pages.map(async (p) => ({ title: await p.title().catch(() => ''), url: p.url() }))) });
 }
 async function detach(v) {
@@ -380,8 +410,8 @@ async function handle(v, m) {
   const p = v.page, ctx = await getCtx();
   if (m.t === 'size') { v.w = num(m.w, 200, 4096); v.h = num(m.h, 200, 4096); return attach(v, p); }
   if (m.t === 'newtab') return void (await ctx.newPage());
-  if (m.t === 'tab') return attach(v, ctx.pages()[m.i] ?? p);
-  if (m.t === 'close') return void (await ctx.pages()[m.i]?.close());
+  if (m.t === 'tab') return attach(v, shown(ctx)[m.i] ?? p);
+  if (m.t === 'close') return void (await shown(ctx)[m.i]?.close());
   if (m.t === 'picked') {
     const fc = v.chooser, files = v.picked ?? []; v.chooser = null; v.picked = [];
     if (fc && files.length) await fc.setFiles(fc.isMultiple() ? files : files.slice(0, 1)).catch((e) => sendJson(v, { t: 'dl', state: 'failed', name: 'upload', error: e.message }));
@@ -458,10 +488,41 @@ async function onConnect(ws) {
   v.q = (async () => {
     try {
       const ctx = await getCtx();
-      await attach(v, ctx.pages()[0] ?? await ctx.newPage());
+      await restoreTabs(ctx); // the browser may already be open for a watch, without them
+      await attach(v, shown(ctx)[0] ?? await ctx.newPage());
     } catch (e) { console.error('browser start failed:', e.message); ws.close(1011, 'browser failed'); }
   })();
 }
+
+// ---- page watches: one at a time, in a background tab of the same signed-in profile ----
+const WATCHES = path.join(STATE, 'watches.json');
+const watches = watch.load(WATCHES);
+let checking = 0, watchQ = Promise.resolve();
+const runSoon = (w) => (watchQ = watchQ.then(() => runWatch(w), () => runWatch(w)));
+async function runWatch(w) {
+  if (!watches.includes(w)) return { error: 'deleted' };
+  checking++;
+  const wasOpen = !!ctxP;
+  let text = null, error = '';
+  try {
+    const ctx = await getCtx({ quiet: true });
+    quietNext = 1;
+    let p; try { p = await ctx.newPage(); } finally { quietNext = 0; } // checks run one at a time
+    bg.add(p);
+    try { text = await watch.read(p, w); } finally { await p.close().catch(() => {}); }
+  } catch (e) { error = e.message.split('\n')[0]; }
+  finally { checking--; }
+  const note = watch.record(w, text, error, Date.now());
+  watch.save(WATCHES, watches);
+  await watch.notify(PYD_URL, NOTIFY_TOKEN, note).catch((e) => console.error('watch notify:', e.message));
+  if (!wasOpen && !viewer && !downloading && !checking) { // started only for this check: close it again
+    const ctx = await ctxP?.catch(() => null);
+    if (ctx && !viewer) { await exportCookies(ctx); await ctx.close().catch(() => {}); }
+  }
+  return { ok: !error, error, changed: !!note && text !== null };
+}
+const queued = new Set();
+setInterval(() => { const now = Date.now(); for (const w of watches) if (watch.due(w, now) && !queued.has(w)) { queued.add(w); runSoon(w).finally(() => queued.delete(w)); } }, 60_000).unref();
 
 if (isNaN(LISTEN)) { fs.rmSync(LISTEN, { force: true }); server.listen(LISTEN, () => fs.chmodSync(LISTEN, 0o660)); }
 else server.listen(+LISTEN, '127.0.0.1');

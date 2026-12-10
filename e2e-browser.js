@@ -2,7 +2,7 @@
 // frames, a page's file picker gets a file from the viewer, and an unwatched browser restarts with its tabs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -77,4 +77,66 @@ test('viewer takeover, adaptive frames, file uploads, idle restart', { timeout: 
   v.ws.close(); await until(() => /idle restart: browser closed after .* 1 tabs kept/.test(out), 20_000);
   const w = open(); await until(() => w.meta.some((m) => m.t === 'tabs' && m.tabs[0]?.url === page));
   w.ws.close();
+});
+
+test('page watches: background tab, change notice through Pyd, browser closed again after', { timeout: 120_000 }, async (t) => {
+  let value = 'Price: 10';
+  const site = http.createServer((q, r) => r.end(q.url === '/watched' ? `<!doctype html><title>w</title><p id=v>${value}</p><p>static</p>`
+    : '<!doctype html><title>start</title><p>start</p>'));
+  await new Promise((r) => site.listen(0, '127.0.0.1', r)); t.after(() => site.close());
+  const sitebase = `http://127.0.0.1:${site.address().port}`;
+  const notes = [];
+  const pyd = http.createServer((q, r) => { let b = ''; q.on('data', (c) => (b += c)).on('end', () => { notes.push({ auth: q.headers.authorization, path: q.url, ...JSON.parse(b) }); r.end('{"ok":true}'); }); });
+  await new Promise((r) => pyd.listen(0, '127.0.0.1', r)); t.after(() => pyd.close());
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-e2e-')), port = 20001 + (process.pid % 20000);
+  let out = '';
+  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: String(port), RB_PASSWORD: 'pw-pw-pw-pw-pw-pw', RB_TOTP_SECRET: SECRET,
+    RB_PROFILE: path.join(dir, 'profile'), RB_SCRIPTS: dir, STATE_DIRECTORY: dir, RB_IDLE_RESTART_MIN: '0.05',
+    RB_PYD_URL: `http://127.0.0.1:${pyd.address().port}`, RB_PYD_NOTIFY_TOKEN: 'notify-token' } });
+  p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
+  t.after(() => { p.kill(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 50; i++) { try { await fetch(base + '/style.css'); break; } catch { await sleep(100); } }
+  const login = await fetch(base + '/login', { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `password=pw-pw-pw-pw-pw-pw&code=${totp(SECRET)}` });
+  const cookie = login.headers.get('set-cookie').split(';')[0], H = { cookie, 'x-rb': '1' };
+  const until = async (f, ms = 15_000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) { const x = await f(); if (x) return x; } assert.fail('timed out: ' + f + '\n' + out); };
+  const chromes = () => { try { return execFileSync('pgrep', ['-f', '--', path.join(dir, 'profile')]).toString().trim().split('\n').length; } catch { return 0; } }; // no shell: it would match itself
+
+  // a viewer on a page of its own
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie } }), meta = [];
+  ws.on('message', (d, bin) => { if (!bin) meta.push(JSON.parse(d)); else ws.send('{"t":"ack"}'); });
+  await until(() => meta.some((m) => m.t === 'view'));
+  ws.send(JSON.stringify({ t: 'go', url: sitebase + '/start' }));
+  await until(() => meta.some((m) => m.t === 'tabs' && m.tabs[0]?.url === sitebase + '/start'));
+
+  const put = (body, h = H) => fetch(base + '/api/watches/w1', { method: 'PUT', headers: { ...h, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await put({ url: sitebase + '/watched', minutes: 5 }, { cookie })).status, 400, 'needs the X-RB header');
+  assert.equal((await put({ url: 'file:///etc/passwd', minutes: 5 })).status, 400);
+  assert.equal((await put({ name: 'Shop', url: sitebase + '/watched', selector: '#v', minutes: 5 })).status, 204);
+  const check = async () => (await fetch(base + '/api/watches/w1/check', { method: 'POST', headers: H })).json();
+  assert.deepEqual(await check(), { ok: true, error: '', changed: false });
+  value = 'Price: 8';
+  assert.deepEqual(await check(), { ok: true, error: '', changed: true });
+  assert.equal(notes.length, 1);
+  assert.deepEqual(notes[0], { auth: 'Bearer notify-token', path: '/v1/notify', title: 'Shop changed', body: `Price: 8\n${sitebase}/watched` });
+  const [w] = await (await fetch(base + '/api/watches', { headers: { cookie } })).json();
+  assert.equal(w.preview, 'Price: 8'); assert.ok(!('text' in w) && !('hash' in w) && w.checked > 0);
+
+  // the viewer never saw the watch tab: one tab, still its own page
+  await sleep(500);
+  assert.ok(meta.filter((m) => m.t === 'tabs').every((m) => m.tabs.length === 1 && !m.tabs.some((x) => x.url.endsWith('/watched'))), JSON.stringify(meta.filter((m) => m.t === 'tabs')));
+
+  // unwatched: the browser closes; a check opens it without the user's tabs and closes it again
+  ws.close(); await until(() => /idle restart: browser closed after .* 1 tabs kept/.test(out), 20_000);
+  await until(() => chromes() === 0);
+  assert.equal((await check()).ok, true);
+  await until(() => chromes() === 0, 10_000);
+  // the next viewer still gets its tab back
+  const ws2 = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie } }), meta2 = [];
+  ws2.on('message', (d, bin) => { if (!bin) meta2.push(JSON.parse(d)); else ws2.send('{"t":"ack"}'); });
+  await until(() => meta2.some((m) => m.t === 'tabs' && m.tabs.length === 1 && m.tabs[0]?.url === sitebase + '/start'));
+  ws2.close();
+  assert.equal((await fetch(base + '/api/watches/w1', { method: 'DELETE', headers: H })).status, 204);
+  assert.deepEqual(await (await fetch(base + '/api/watches', { headers: { cookie } })).json(), []);
 });
