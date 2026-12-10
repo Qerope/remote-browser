@@ -32,6 +32,7 @@ Options (environment variables for the installer):
 Settings in `/etc/remote-browser.env` (restart the service after changing them):
 
 - `RB_PYD_SIGNIN=https://pyd.example/pyd/sso?h=rb.example.com&p=/`: sign in through [Pyd](https://github.com/Qerope/Pyd) as well. nginx asks Pyd who the browser is (`auth_request` to Pyd's `/v1/authz?soft=1`) and passes the answer as `X-Pyd-User`, which counts as signed in; the login page gets a **Sign in with Pyd** button that goes to this URL. nginx must always overwrite `X-Pyd-User`, and only `rbrowser` group members can reach the socket otherwise.
+  With it, a Pyd app or Qued token in `Authorization: Bearer` also signs in to `/api/read` (POST `{url, selector}`, header `X-RB: 1`: the page as text, as this browser sees it) and `/api/watches`. `RB_PYD_ME` is where Ryd checks the token (default `http://127.0.0.1:8771/v1/me`).
 - `RB_PYD_URL=https://pyd.example/pyd` and `RB_PYD_DROP_TOKEN=…` (a Pyd `drop` token: `docker exec pyd python admin.py token drop "Remote browser"`): downloads are allowed, and each finished one is uploaded to Pyd under `Downloads/` (up to 95 MB), then deleted here. The token can only add new files there.
 
 The installer's `PYD_SECRET_URL=https://rb.example.com` stores this browser's address in Pyd (container `pyd` on the same host) for the Pyd apps.
