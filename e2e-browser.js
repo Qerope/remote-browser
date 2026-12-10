@@ -123,6 +123,9 @@ test('page watches: background tab, change notice through Pyd, browser closed ag
   const [w] = await (await fetch(base + '/api/watches', { headers: { cookie } })).json();
   assert.equal(w.preview, 'Price: 8'); assert.ok(!('text' in w) && !('hash' in w) && w.checked > 0);
 
+  assert.equal((await put({ name: 'Items', url: sitebase + '/watched', selector: 'p', minutes: 5 })).status, 204);
+  assert.equal((await check()).ok, true);
+  assert.equal((await (await fetch(base + '/api/watches', { headers: { cookie } })).json())[0].preview, 'Price: 8\nstatic', 'every match, one line each');
   // the viewer never saw the watch tab: one tab, still its own page
   await sleep(500);
   assert.ok(meta.filter((m) => m.t === 'tabs').every((m) => m.tabs.length === 1 && !m.tabs.some((x) => x.url.endsWith('/watched'))), JSON.stringify(meta.filter((m) => m.t === 'tabs')));

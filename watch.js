@@ -51,14 +51,15 @@ export function record(w, text, error, now) {
   return note;
 }
 
-// The page's text (or the selector's first match), after it has settled. `page` is a Playwright page.
+// The page's text (or the selector's matches), after it has settled. `page` is a Playwright page.
 export async function read(page, w) {
   await page.goto(w.url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
   await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
-  if (w.selector) {
-    const el = page.locator(w.selector).first();
-    await el.waitFor({ timeout: 15_000 });
-    return tidy(await el.innerText());
+  if (w.selector) { // several matches (a list of items): one line each, so a notice names the items that changed
+    const all = page.locator(w.selector);
+    await all.first().waitFor({ timeout: 15_000 });
+    const texts = (await all.allInnerTexts()).map(tidy).filter(Boolean);
+    return texts.length === 1 ? texts[0] : texts.map((t) => t.replace(/\n/g, ' · ')).join('\n');
   }
   return tidy(await page.evaluate(() => document.body?.innerText || ''));
 }
