@@ -201,7 +201,7 @@ const server = http.createServer(async (req, res) => {
     let v; try { v = watch.validate({ ...JSON.parse(b), minutes: watch.MIN_MINUTES }); } catch { v = 'bad body'; }
     if (typeof v === 'string') return send(400, v, 'text/plain');
     try { return send(200, JSON.stringify({ text: (await inQueue(() => inBackground((p) => watch.read(p, v)))).slice(0, 200_000) }), 'application/json'); }
-    catch (e) { return send(502, JSON.stringify({ error: e.message.split('\n')[0] }), 'application/json'); }
+    catch (e) { return send(422, JSON.stringify({ error: e.message.split('\n')[0] }), 'application/json'); } // not 502: Cloudflare swaps those for its own page
   }
   if (url.startsWith('/api/watches')) {
     if (!authed(req) && !(await bearerOk(req))) return send(401, 'unauthorized', 'text/plain');

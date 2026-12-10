@@ -150,6 +150,8 @@ test('page watches: background tab, change notice through Pyd, browser closed ag
   assert.equal((await read({ authorization: 'Bearer ' + 'x'.repeat(40) })).status, 401);
   assert.equal((await read({})).status, 401);
   assert.equal((await read({ cookie })).status, 200);
+  const miss = await read(Q, { url: sitebase + '/watched', selector: '#none' });
+  assert.equal(miss.status, 422); assert.match((await miss.json()).error, /Timeout|waiting/i);
   assert.equal((await read(Q, { url: 'file:///etc/passwd' })).status, 400);
   assert.equal((await fetch(base + '/api/read', { method: 'POST', headers: { ...Q, 'content-type': 'application/json' }, body: '{}' })).status, 400, 'needs the X-RB header');
   assert.equal((await fetch(base + '/api/watches', { headers: Q })).status, 200);
