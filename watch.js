@@ -22,7 +22,7 @@ export function validate(b) {
   const minutes = Math.round(+b.minutes);
   if (!(minutes >= MIN_MINUTES && minutes <= 7 * 1440)) return `Every ${MIN_MINUTES} minutes to 7 days`;
   const name = String(b.name || u.hostname).trim().slice(0, 80), selector = String(b.selector || '').trim().slice(0, 500);
-  return { name, url: u.href, selector, minutes };
+  return { name, url: u.href, selector, minutes, paused: b.paused === true };
 }
 
 export const tidy = (s) => String(s).replace(/[ \t ]+/g, ' ').split('\n').map((l) => l.trim()).filter(Boolean).join('\n');

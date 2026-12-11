@@ -144,7 +144,8 @@ test('page watches: validation, change detection, failure notice, summary', () =
   assert.equal(typeof watch.validate({ url: 'https://a.com', minutes: 1 }), 'string');
   assert.equal(typeof watch.validate({ url: 'not a url', minutes: 60 }), 'string');
   const v = watch.validate({ url: 'https://shop.example/item', minutes: '15', selector: ' .price ' });
-  assert.deepEqual(v, { name: 'shop.example', url: 'https://shop.example/item', selector: '.price', minutes: 15 });
+  assert.deepEqual(v, { name: 'shop.example', url: 'https://shop.example/item', selector: '.price', minutes: 15, paused: false });
+  assert.ok(!watch.due({ ...watch.validate({ url: 'https://a.com', minutes: 60, paused: true }), checked: 0 }, Date.now()));
   assert.equal(watch.tidy('  a \t b \n\n  c  '), 'a b\nc');
   const w = { ...v, id: 'x', checked: 0 };
   assert.ok(watch.due(w, Date.now()) && !watch.due({ ...w, checked: Date.now() }, Date.now()));

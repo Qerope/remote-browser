@@ -216,7 +216,7 @@ const server = http.createServer(async (req, res) => {
       let v; try { v = watch.validate(JSON.parse(b)); } catch { v = 'bad body'; }
       if (typeof v === 'string') return send(400, v, 'text/plain');
       const old = watches[i], same = old && old.url === v.url && old.selector === v.selector;
-      const w = { ...(same ? old : { checked: 0 }), ...v, id, paused: false };
+      const w = { ...(same ? old : { checked: 0 }), ...v, id };
       if (i < 0) watches.push(w); else watches[i] = w;
       watch.save(WATCHES, watches);
       if (!same) runSoon(w);
