@@ -465,13 +465,15 @@ async function handle(v, m) {
   }
 }
 
+// "Origin: null" (sandboxed frames, file: pages) is no URL: new URL() threw and took the server down
+const sameOrigin = (o, host) => { if (!o) return true; try { return new URL(o).host === host; } catch { return false; } };
 const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20, perMessageDeflate: false });
 server.on('upgrade', (req, sock, head) => {
   const o = req.headers.origin;
   const p = new URL(req.url, 'http://x').pathname;
   if (p.startsWith('/apps/')) { // raw byte pipe to the app's own WebSocket, after this login and an Origin check
     const app = appFor(req.url);
-    if (!app?.rest || !authed(req) || (o && new URL(o).host !== req.headers.host)) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
+    if (!app?.rest || !authed(req) || !sameOrigin(o, req.headers.host)) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
     const u = app.url, secure = u.protocol === 'https:', port = +(u.port || (secure ? 443 : 80));
     const up = secure ? tls.connect({ host: u.hostname, port, servername: net.isIP(u.hostname) ? '' : u.hostname, rejectUnauthorized: false }) : net.connect(port, u.hostname);
     up.once(secure ? 'secureConnect' : 'connect', () => {
@@ -483,7 +485,7 @@ server.on('upgrade', (req, sock, head) => {
     up.on('error', () => sock.destroy()); sock.on('error', () => up.destroy()); up.on('close', () => sock.destroy()); sock.on('close', () => up.destroy());
     return;
   }
-  if (!(p === '/ws' || (p === '/vnc' && VNC)) || !authed(req) || (o && new URL(o).host !== req.headers.host)) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
+  if (!(p === '/ws' || (p === '/vnc' && VNC)) || !authed(req) || !sameOrigin(o, req.headers.host)) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
   const target = VNCS[+(new URL(req.url, 'http://x').searchParams.get('m') || 0)] ?? VNCS[0];
   wss.handleUpgrade(req, sock, head, p === '/vnc' ? (ws) => onVnc(ws, target) : onConnect);
 });

@@ -83,6 +83,7 @@ test('auth gates everything that matters', async (t) => {
   assert.equal(subEcho, '/sub/hid:k', 'and so does its WebSocket');
   const wsDenied = (headers) => new Promise((resolve) => { const w = new WebSocket(`ws+unix://${sock}:/apps/my-app/audio`, { headers }); w.on('open', () => resolve(false)); w.on('error', () => resolve(true)); });
   assert.ok(await wsDenied({}), 'app ws without login'); assert.ok(await wsDenied({ cookie, origin: 'http://evil.example' }), 'app ws cross-origin');
+  assert.ok(await wsDenied({ cookie, origin: 'null' }), 'app ws from an opaque origin');
   assert.equal((await req('GET', '/api/scripts')).res.statusCode, 401);
   const put = (name, body, type = 'application/json') => new Promise((resolve) => { const r = http.request({ socketPath: sock, method: 'PUT', path: '/api/scripts/' + name, headers: { cookie, 'content-type': type } }, (res) => { res.resume(); resolve(res.statusCode); }); r.end(body); });
   assert.equal(await put('a.user.js', JSON.stringify({ code: '// @match https://a.com/*' }), 'text/plain'), 415);
@@ -92,6 +93,8 @@ test('auth gates everything that matters', async (t) => {
   const rejected = (headers) => new Promise((resolve) => { const w = new WebSocket(`ws+unix://${sock}:/ws`, { headers }); w.on('open', () => resolve(false)); w.on('error', () => resolve(true)); });
   assert.ok(await rejected({}), 'ws without cookie');
   assert.ok(await rejected({ cookie, origin: 'http://evil.example' }), 'ws cross-origin');
+  assert.ok(await rejected({ cookie, origin: 'null' }), 'ws from an opaque origin');
+  assert.equal((await req('GET', '/style.css')).res.statusCode, 200, 'still up after them');
 });
 
 test('Pyd sign-in and sessions that survive a restart', async (t) => {
