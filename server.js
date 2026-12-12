@@ -35,12 +35,25 @@ const VNCS = (process.env.RB_VNC || '').split(',').map((s) => s.trim()).filter(B
 const VNC = VNCS.length > 0;
 // Web apps on private addresses (optional), served under /apps/<name>/ behind this login:
 // "Name=http(s)://host:port[,Name=…]", e.g. "Mini=https://10.147.20.79:8443". The app must use relative URLs.
+// "Name=url|url…" lists fallbacks: every 10 s the first address that takes a TCP connection within 3 s is used.
 const esc = (t) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const APPS = new Map((process.env.RB_APPS || '').split(',').map((s) => s.trim()).filter(Boolean).map((s) => {
-  const [name, u] = s.split(/=(.*)/s); let url; try { url = new URL(u); } catch {}
-  if (!name?.trim() || !url || !/^https?:$/.test(url.protocol)) { console.error('RB_APPS entries must be Name=http(s)://host:port'); process.exit(1); }
-  return [name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), { name: name.trim(), url }];
+  const [name, u] = s.split(/=(.*)/s);
+  const urls = (u || '').split('|').map((x) => { try { return new URL(x); } catch { return null; } });
+  if (!name?.trim() || urls.some((x) => !x || !/^https?:$/.test(x.protocol))) { console.error('RB_APPS entries must be Name=http(s)://host:port[|http(s)://host:port]'); process.exit(1); }
+  return [name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), { name: name.trim(), urls, url: urls[0] }];
 }));
+const reach = (u) => new Promise((ok) => {
+  const c = net.connect(+(u.port || (u.protocol === 'https:' ? 443 : 80)), u.hostname), done = (v) => { c.destroy(); ok(v); };
+  c.setTimeout(3000, () => done(false)); c.on('connect', () => done(true)).on('error', () => done(false));
+});
+async function pickApps() {
+  for (const a of APPS.values()) if (a.urls.length > 1) for (const u of a.urls) if (await reach(u)) {
+    if (a.url !== u) console.log(`${a.name}: now through ${u.host}`);
+    a.url = u; break;
+  }
+}
+if ([...APPS.values()].some((a) => a.urls.length > 1)) { pickApps(); setInterval(pickApps, 10_000).unref(); }
 // Pyd sign-in (optional): nginx asks Pyd who the browser is (auth_request) and passes it as X-Pyd-User, which then
 // counts as signed in. RB_PYD_SIGNIN is where the login page's Pyd button goes. Only set it when nginx always
 // overwrites X-Pyd-User (see deploy/nginx.conf): anyone who can reach the socket directly could send it.

@@ -44,7 +44,7 @@ test('auth gates everything that matters', async (t) => {
   await new Promise((r) => app.listen(0, '127.0.0.1', r)); t.after(() => app.close());
   const appPort = app.address().port;
   const scriptsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-scripts-'));
-  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir, STATE_DIRECTORY: scriptsDir, RB_APPS: `My <App>=http://127.0.0.1:${appPort},Sub=http://127.0.0.1:${appPort}/sub/` } });
+  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir, STATE_DIRECTORY: scriptsDir, RB_APPS: `My <App>=http://127.0.0.1:${appPort},Sub=http://127.0.0.1:${appPort}/sub/,Two=http://127.0.0.1:1/a/|http://127.0.0.1:${appPort}/b/` } });
   t.after(() => p.kill());
   const req = (method, url, { body, cookie } = {}) => new Promise((resolve, reject) => {
     const r = http.request({ socketPath: sock, method, path: url, headers: { ...(cookie && { cookie }), ...(body && { 'content-type': 'application/x-www-form-urlencoded' }) } }, (res) => { let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => resolve({ res, d })); });
@@ -79,6 +79,7 @@ test('auth gates everything that matters', async (t) => {
   const echo = await new Promise((resolve) => { const w = new WebSocket(`ws+unix://${sock}:/apps/my-app/audio?q=1`, { headers: { cookie } }); w.on('open', () => w.send('hi')); w.on('message', (d) => { resolve(String(d)); w.close(); }); w.on('error', (e) => resolve('error ' + e.message)); });
   assert.equal(echo, '/audio?q=1:hi', 'WebSocket passes through');
   assert.equal(JSON.parse((await req('GET', '/apps/sub/api/x?y=1', { cookie })).d).url, '/sub/api/x?y=1', 'an app URL with a path keeps it');
+  assert.equal(JSON.parse((await req('GET', '/apps/two/x', { cookie })).d).url, '/b/x', 'an unreachable first address falls back to the next');
   const subEcho = await new Promise((resolve) => { const w = new WebSocket(`ws+unix://${sock}:/apps/sub/hid`, { headers: { cookie } }); w.on('open', () => w.send('k')); w.on('message', (d) => { resolve(String(d)); w.close(); }); w.on('error', (e) => resolve('error ' + e.message)); });
   assert.equal(subEcho, '/sub/hid:k', 'and so does its WebSocket');
   const wsDenied = (headers) => new Promise((resolve) => { const w = new WebSocket(`ws+unix://${sock}:/apps/my-app/audio`, { headers }); w.on('open', () => resolve(false)); w.on('error', () => resolve(true)); });
