@@ -287,8 +287,9 @@ const applyAll = () => ctxP?.then((ctx) => ctx.pages().forEach((p) => applyScrip
 // Headless Chromium announces itself as 'HeadlessChrome' in its user agent, which is what bot checks look for.
 const chromeMajor = () => { try { return /(\d+)\./.exec(execFileSync(chromium.executablePath(), ['--version']))[1]; } catch {} };
 function getCtx({ quiet = false } = {}) {
-  const major = chromeMajor();
-  return (ctxP ??= chromium.launchPersistentContext(PROFILE, {
+  if (ctxP) return ctxP;
+  const major = chromeMajor(), born = Date.now();
+  return (ctxP = chromium.launchPersistentContext(PROFILE, {
     // Full Chromium in new-headless mode and without automation flags, so sites see an ordinary browser (fewer captchas).
     channel: 'chromium', headless: true, chromiumSandbox: true, acceptDownloads: DOWNLOADS, viewport: { width: 1280, height: 720 },
     locale: 'en-US', ignoreDefaultArgs: ['--enable-automation'], args: ['--disable-blink-features=AutomationControlled', ...(PROXY ? ['--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,' + Buffer.from(PAC).toString('base64')] : [])],
@@ -298,19 +299,33 @@ function getCtx({ quiet = false } = {}) {
     await ctx.exposeBinding('__rbClip', ({ page }, text) => { if (viewer?.page === page && typeof text === 'string') sendJson(viewer, { t: 'clip', s: text.slice(0, 100_000) }); });
     await ctx.addInitScript(CLIP_HOOK);
     const tick = setInterval(() => exportCookies(ctx), 30 * 60_000);
-    ctx.on('close', () => { ctxP = undefined; clearInterval(tick); });
+    ctx.on('close', () => {
+      ctxP = undefined; clearInterval(tick);
+      if (Date.now() - born > 60_000) reopen ??= open; // it crashed: the tabs come back, unless they crashed it right away
+    });
     ctx.pages().forEach(wire);
     ctx.on('page', (p) => { if (quietNext > 0) { quietNext--; bg.add(p); return; } wire(p); if (viewer) attach(viewer, p); });
     if (!quiet) await restoreTabs(ctx);
     return ctx;
   }, (e) => { ctxP = undefined; throw e; }));
 }
-async function restoreTabs(ctx) { // the tabs that were open before an idle restart
-  if (!reopen?.length) return;
-  const [first, ...rest] = reopen; reopen = null;
-  await (shown(ctx)[0] ?? await ctx.newPage()).goto(first, { waitUntil: 'commit' }).catch(() => {});
-  for (const u of rest) (await ctx.newPage()).goto(u, { waitUntil: 'commit' }).catch(() => {});
+async function restoreTabs(ctx) { // the tabs that were open before a restart of the browser or the server
+  const r = reopen; reopen = null;
+  if (!r?.urls.length) return;
+  const [first, ...rest] = r.urls, pages = [shown(ctx)[0] ?? await ctx.newPage()];
+  await pages[0].goto(first, { waitUntil: 'commit', timeout: 10_000 }).catch(() => {});
+  for (const u of rest) { const p = await ctx.newPage(); pages.push(p); p.goto(u, { waitUntil: 'commit' }).catch(() => {}); }
+  last = pages[r.active] ?? pages[0];
 }
+const TABS = path.join(STATE, 'tabs.json');
+let open = null, last = null, quitting = false, tabsT; // { urls, active } as last written, and the page the viewer was on
+function saveTabs(ctx) {
+  if (reopen) return; // the earlier tabs aren't back yet
+  const pages = shown(ctx).filter((p) => /^https?:/.test(p.url()));
+  open = { urls: pages.map((p) => p.url()), active: Math.max(0, pages.indexOf(last)) };
+  try { fs.writeFileSync(TABS + '.tmp', JSON.stringify(open), { mode: 0o600 }); fs.renameSync(TABS + '.tmp', TABS); } catch (e) { console.error('tabs not saved:', e.message); }
+}
+const tabsChanged = () => { clearTimeout(tabsT); tabsT = setTimeout(async () => { const ctx = await ctxP?.catch(() => null); if (ctx) saveTabs(ctx); }, 1000); tabsT.unref(); };
 // Runs in every page before its own scripts. The page can't tell the difference: its writes still succeed.
 const CLIP_HOOK = `(() => {
   const out = (t) => { try { if (t) window.__rbClip(String(t)); } catch {} };
@@ -327,7 +342,8 @@ const copySelection = (p) => p.evaluate(() => { const a = document.activeElement
 // Chromium only grows over days: with nobody watching for an hour it's closed, and opened again with the same tabs
 // (cookies and logins live in the profile) when someone connects.
 const IDLE_RESTART = +(process.env.RB_IDLE_RESTART_MIN ?? 60) * 60_000;
-let idleT, reopen = null, downloading = 0;
+let idleT, downloading = 0;
+let reopen = (() => { try { const r = JSON.parse(fs.readFileSync(path.join(STATE, 'tabs.json'), 'utf8')); return Array.isArray(r.urls) ? r : null; } catch { return null; } })();
 function idleRestart() {
   clearTimeout(idleT);
   if (!IDLE_RESTART) return;
@@ -335,12 +351,12 @@ function idleRestart() {
     if (viewer || !ctxP) return;
     if (downloading || checking) return idleRestart();
     const ctx = await ctxP.catch(() => null); if (!ctx || viewer) return;
-    const urls = shown(ctx).map((p) => p.url()).filter((u) => /^https?:/.test(u));
+    clearTimeout(tabsT); saveTabs(ctx);
     const used = () => os.totalmem() - os.freemem(), before = used();
     await exportCookies(ctx);
     await ctx.close().catch(() => {});
-    if (!viewer) reopen = urls;
-    console.log(`idle restart: browser closed after ${IDLE_RESTART / 60_000} min unwatched, ${urls.length} tabs kept, ${Math.round((before - used()) / 2 ** 20)} MB freed`);
+    if (!viewer) reopen ??= open;
+    console.log(`idle restart: browser closed after ${IDLE_RESTART / 60_000} min unwatched, ${(reopen ?? open)?.urls.length ?? 0} tabs kept, ${Math.round((before - used()) / 2 ** 20)} MB freed`);
   }, IDLE_RESTART);
 }
 // YouTube sign-in for the Lyd server (RB_YT_COOKIES): this browser's Google and YouTube cookies in the Netscape format
@@ -394,9 +410,12 @@ function wire(p) {
   const upd = () => viewer && tabs(viewer);
   p.on('domcontentloaded', upd); p.on('framenavigated', upd); p.on('load', upd);
   p.on('close', async () => {
+    if (quitting) return;
     if (viewer?.page !== p) return upd();
-    const ctx = await getCtx(); const pages = shown(ctx);
-    attach(viewer, pages.at(-1) ?? await ctx.newPage()).catch(() => {});
+    try {
+      const ctx = await getCtx(), page = shown(ctx).at(-1) ?? await ctx.newPage();
+      if (viewer) attach(viewer, page);
+    } catch (e) { console.error('no tab to show:', e.message); viewer?.ws.close(1011, 'browser failed'); }
   });
 }
 const sendJson = (v, o) => v.ws.readyState === 1 && v.ws.send(JSON.stringify(o));
@@ -431,7 +450,7 @@ function adapt(v, cdp) {
 }
 async function doAttach(v, page) {
   await detach(v);
-  v.page = page;
+  v.page = last = page; tabsChanged();
   await page.setViewportSize({ width: v.w, height: v.h }).catch(() => {});
   sendJson(v, { t: 'view', w: v.w, h: v.h });
   const cdp = (v.cdp = await page.context().newCDPSession(page));
@@ -547,7 +566,7 @@ async function onConnect(ws) {
     try {
       const ctx = await getCtx();
       await restoreTabs(ctx); // the browser may already be open for a watch, without them
-      await attach(v, shown(ctx)[0] ?? await ctx.newPage());
+      await attach(v, shown(ctx).find((p) => p === last) ?? shown(ctx)[0] ?? await ctx.newPage());
     } catch (e) { console.error('browser start failed:', e.message); ws.close(1011, 'browser failed'); }
   })();
 }
