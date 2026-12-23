@@ -407,7 +407,14 @@ function wire(p) {
     viewer.chooser = fc; viewer.picked = [];
     sendJson(viewer, { t: 'pick', multiple: fc.isMultiple() });
   });
-  const upd = () => viewer && tabs(viewer);
+  // alert, confirm and prompt go to the viewer. The page waits for the answer, so without a viewer it's a no.
+  p.on('dialog', (d) => {
+    if (d.type() === 'beforeunload') return d.accept().catch(() => {});
+    if (viewer?.page !== p) return d.dismiss().catch(() => {});
+    viewer.dialog = d;
+    sendJson(viewer, { t: 'dialog', kind: d.type(), s: d.message().slice(0, 5000), v: d.defaultValue() });
+  });
+  const upd = () => { tabsChanged(); if (viewer) tabs(viewer).catch(() => {}); };
   p.on('domcontentloaded', upd); p.on('framenavigated', upd); p.on('load', upd);
   p.on('close', async () => {
     if (quitting) return;
@@ -542,15 +549,20 @@ function onVnc(ws, { host, port }) {
   ws.on('message', (d) => tcp.write(d)).on('close', () => tcp.destroy());
 }
 
+function answer(v, ok, text) {
+  const d = v.dialog; v.dialog = null;
+  if (d) (ok ? d.accept(typeof text === 'string' ? text : undefined) : d.dismiss()).catch(() => {});
+}
 async function onConnect(ws) {
   viewer?.ws.close(4000, 'opened elsewhere');
   const v = (viewer = { ws, page: null, cdp: null, w: 1280, h: 720, q: Promise.resolve(), lock: Promise.resolve(), pend: {} });
   clearTimeout(idleT);
-  ws.on('close', () => { detach(v); if (viewer === v) { viewer = null; idleRestart(); ctxP?.then(exportCookies, () => {}); } });
+  ws.on('close', () => { detach(v); answer(v, false); if (viewer === v) { viewer = null; idleRestart(); ctxP?.then(exportCookies, () => {}); } });
   ws.on('message', (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m !== 'object') return;
     if (m.t === 'ack') return v.release?.();
+    if (m.t === 'dialog') return answer(v, m.ok === true, m.s); // not queued: the click that opened it is still waiting
     if (m.t === 'move' || m.t === 'wheel') { // coalesce bursts: only the latest position / the summed scroll matters
       const q = v.pend[m.t];
       if (q) { if (m.t === 'move') Object.assign(q, m); else { q.dx = (+q.dx || 0) + (+m.dx || 0); q.dy = (+q.dy || 0) + (+m.dy || 0); } return; }

@@ -56,6 +56,11 @@ function onMeta(m) {
   if (m.t === 'clip') return onClip(m.s);
   if (m.t === 'view') { view = m; if (c.width !== m.w || c.height !== m.h) { c.width = m.w; c.height = m.h; } return; }
   if (m.t === 'pick') return onPick(m);
+  if (m.t === 'dialog') { // the page waits for this answer
+    const r = m.kind === 'prompt' ? prompt(m.s, m.v) : m.kind === 'confirm' ? confirm(m.s) : (alert(m.s), true);
+    send({ t: 'dialog', ok: r !== null && r !== false, s: typeof r === 'string' ? r : undefined });
+    return releaseAll(); // the key that opened it came up in the dialog
+  }
   if (m.t === 'dl') return toast(DL[m.state] + (m.state === 'saved' ? m.path : m.name) + (m.error ? ` (${m.error})` : ''));
   if (m.t !== 'tabs') return;
   const nav = $('tabs'); nav.replaceChildren();
