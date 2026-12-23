@@ -52,7 +52,7 @@ test('auth gates everything that matters', async (t) => {
   await new Promise((r) => app.listen(0, '127.0.0.1', r)); t.after(() => app.close());
   const appPort = app.address().port;
   const scriptsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-scripts-'));
-  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir, STATE_DIRECTORY: scriptsDir, RB_APPS: `My <App>=http://127.0.0.1:${appPort},Sub=http://127.0.0.1:${appPort}/sub/,Two=http://127.0.0.1:1/a/|http://127.0.0.1:${appPort}/b/` } });
+  const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: sock, RB_PASSWORD: 'correct-horse-battery', RB_TOTP_SECRET: SECRET, RB_SCRIPTS: scriptsDir, STATE_DIRECTORY: scriptsDir, RB_VNC: `127.0.0.1:${appPort}`, RB_PING_MS: '100', RB_APPS: `My <App>=http://127.0.0.1:${appPort},Sub=http://127.0.0.1:${appPort}/sub/,Two=http://127.0.0.1:1/a/|http://127.0.0.1:${appPort}/b/` } });
   t.after(() => p.kill());
   const req = (method, url, { body, cookie } = {}) => new Promise((resolve, reject) => {
     const r = http.request({ socketPath: sock, method, path: url, headers: { ...(cookie && { cookie }), ...(body && { 'content-type': 'application/x-www-form-urlencoded' }) } }, (res) => { let d = ''; res.on('data', (c) => (d += c)); res.on('end', () => resolve({ res, d })); });
@@ -104,6 +104,11 @@ test('auth gates everything that matters', async (t) => {
   assert.ok(await rejected({ cookie, origin: 'http://evil.example' }), 'ws cross-origin');
   assert.ok(await rejected({ cookie, origin: 'null' }), 'ws from an opaque origin');
   assert.equal((await req('GET', '/style.css')).res.statusCode, 200, 'still up after them');
+  // a viewer that stops answering pings is let go, one that answers stays
+  const viewer = (autoPong) => { const w = new WebSocket(`ws+unix://${sock}:/vnc`, { headers: { cookie }, autoPong }); w.on('error', () => {}); return w; };
+  const alive = viewer(true), dead = viewer(false); t.after(() => { alive.terminate(); dead.terminate(); });
+  await new Promise((r) => dead.on('close', r));
+  await new Promise((r) => setTimeout(r, 300)); assert.equal(alive.readyState, WebSocket.OPEN);
 });
 
 test('Pyd sign-in and sessions that survive a restart', async (t) => {

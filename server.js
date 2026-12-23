@@ -515,6 +515,7 @@ async function handle(v, m) {
 
 // "Origin: null" (sandboxed frames, file: pages) is no URL: new URL() threw and took the server down
 const sameOrigin = (o, host) => { if (!o) return true; try { return new URL(o).host === host; } catch { return false; } };
+const PING = +(process.env.RB_PING_MS || 30_000); // Cloudflare drops a connection that's quiet for 100 s
 const wss = new WebSocketServer({ noServer: true, maxPayload: 16 << 20, perMessageDeflate: false });
 server.on('upgrade', (req, sock, head) => {
   const o = req.headers.origin;
@@ -538,6 +539,9 @@ server.on('upgrade', (req, sock, head) => {
   const target = VNCS[+(new URL(req.url, 'http://x').searchParams.get('m') || 0)] ?? VNCS[0];
   wss.handleUpgrade(req, sock, head, (ws) => {
     ws.on('error', (e) => console.error('viewer connection:', e.message)); // too big a message, a broken frame: it closes by itself
+    let missed = 0;
+    const beat = setInterval(() => (missed++ < 2 ? ws.ping() : ws.terminate()), PING);
+    ws.on('pong', () => (missed = 0)); ws.on('close', () => clearInterval(beat));
     p === '/vnc' ? onVnc(ws, target) : onConnect(ws);
   });
 });
