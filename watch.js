@@ -31,8 +31,8 @@ export const due = (w, now) => !w.paused && now - (w.checked || 0) >= w.minutes 
 
 // "3 new lines: …" from the old and new text.
 export function summary(before, after) {
-  const old = new Set(before.split('\n')), added = after.split('\n').filter((l) => !old.has(l));
-  const gone = before.split('\n').filter((l) => l && !new Set(after.split('\n')).has(l)).length;
+  const old = new Set(before.split('\n')), now = new Set(after.split('\n')), added = after.split('\n').filter((l) => !old.has(l));
+  const gone = before.split('\n').filter((l) => l && !now.has(l)).length;
   if (!added.length) return gone ? `${gone} line${gone > 1 ? 's' : ''} removed` : 'Changed';
   return added.slice(0, 3).map((l) => l.slice(0, 160)).join('\n') + (added.length > 3 ? `\n… ${added.length - 3} more` : '');
 }
@@ -44,8 +44,10 @@ export function record(w, text, error, now) {
     w.error = String(error).slice(0, 300); w.fails = (w.fails || 0) + 1;
     return w.fails === 3 ? { title: `${w.name}: the watch keeps failing`, body: w.error } : null;
   }
+  // Only the kept part can be compared; a change further down says "Changed" instead of listing everything after it.
+  const was = w.text || '', cut = (t) => t.slice(0, KEEP).replace(/\n[^\n]*$/, ''), long = was.length >= KEEP;
   const h = hash(text), first = !w.hash;
-  const note = !first && h !== w.hash ? { title: `${w.name} changed`, body: summary(w.text || '', text) + '\n' + w.url } : null;
+  const note = !first && h !== w.hash ? { title: `${w.name} changed`, body: summary(long ? cut(was) : was, long ? cut(text) : text) + '\n' + w.url } : null;
   if (h !== w.hash) { w.hash = h; w.changed = now; }
   w.text = text.slice(0, KEEP); w.error = ''; w.fails = 0;
   return note;

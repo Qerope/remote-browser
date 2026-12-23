@@ -235,7 +235,7 @@ async function respond(req, res) {
       let v; try { v = watch.validate(JSON.parse(b)); } catch { v = 'bad body'; }
       if (typeof v === 'string') return send(400, v, 'text/plain');
       const old = watches[i], same = old && old.url === v.url && old.selector === v.selector;
-      const w = { ...(same ? old : { checked: 0 }), ...v, id };
+      const w = same ? Object.assign(old, v) : { checked: 0, ...v, id }; // same: a check that's running keeps its result
       if (i < 0) watches.push(w); else watches[i] = w;
       watch.save(WATCHES, watches);
       if (!same) runSoon(w);
@@ -612,8 +612,9 @@ async function runWatch(w) {
   if (!watches.includes(w)) return { error: 'deleted' };
   let text = null, error = '';
   try { text = await inBackground((p) => watch.read(p, w)); } catch (e) { error = e.message.split('\n')[0]; }
+  if (!watches.includes(w)) return { error: 'changed meanwhile' };
   const note = watch.record(w, text, error, Date.now());
-  watch.save(WATCHES, watches);
+  try { watch.save(WATCHES, watches); } catch (e) { console.error('watches not saved:', e.message); }
   await watch.notify(PYD_URL, NOTIFY_TOKEN, note).catch((e) => console.error('watch notify:', e.message));
   return { ok: !error, error, changed: !!note && text !== null };
 }
