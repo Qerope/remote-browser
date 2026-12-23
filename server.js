@@ -313,16 +313,18 @@ async function restoreTabs(ctx) { // the tabs that were open before a restart of
   const r = reopen; reopen = null;
   if (!r?.urls.length) return;
   const [first, ...rest] = r.urls, pages = [shown(ctx)[0] ?? await ctx.newPage()];
-  await pages[0].goto(first, { waitUntil: 'commit', timeout: 10_000 }).catch(() => {});
-  for (const u of rest) { const p = await ctx.newPage(); pages.push(p); p.goto(u, { waitUntil: 'commit' }).catch(() => {}); }
+  pages[0].asked = first; await pages[0].goto(first, { waitUntil: 'commit', timeout: 10_000 }).catch(() => {});
+  for (const u of rest) { const p = await ctx.newPage(); pages.push(p); p.asked = u; p.goto(u, { waitUntil: 'commit' }).catch(() => {}); }
   last = pages[r.active] ?? pages[0];
 }
 const TABS = path.join(STATE, 'tabs.json');
 let open = null, last = null, quitting = false, tabsT; // { urls, active } as last written, and the page the viewer was on
 function saveTabs(ctx) {
   if (reopen) return; // the earlier tabs aren't back yet
-  const pages = shown(ctx).filter((p) => /^https?:/.test(p.url()));
-  open = { urls: pages.map((p) => p.url()), active: Math.max(0, pages.indexOf(last)) };
+  // a page that didn't load (no home exit, site down) keeps the address it was asked for or last had
+  for (const p of shown(ctx)) if (/^https?:/.test(p.url())) p.asked = p.url();
+  const pages = shown(ctx).filter((p) => p.asked);
+  open = { urls: pages.map((p) => p.asked), active: Math.max(0, pages.indexOf(last)) };
   try { fs.writeFileSync(TABS + '.tmp', JSON.stringify(open), { mode: 0o600 }); fs.renameSync(TABS + '.tmp', TABS); } catch (e) { console.error('tabs not saved:', e.message); }
 }
 const tabsChanged = () => { clearTimeout(tabsT); tabsT = setTimeout(async () => { const ctx = await ctxP?.catch(() => null); if (ctx) saveTabs(ctx); }, 1000); tabsT.unref(); };
@@ -407,10 +409,10 @@ function wire(p) {
     viewer.chooser = fc; viewer.picked = [];
     sendJson(viewer, { t: 'pick', multiple: fc.isMultiple() });
   });
-  // alert, confirm and prompt go to the viewer. The page waits for the answer, so without a viewer it's a no.
+  // alert, confirm and prompt go to the viewer. The page waits for the answer, so without a viewer that shows them (the iPhone app doesn't yet) it's a no.
   p.on('dialog', (d) => {
     if (d.type() === 'beforeunload') return d.accept().catch(() => {});
-    if (viewer?.page !== p) return d.dismiss().catch(() => {});
+    if (viewer?.page !== p || !viewer.dialogs) return d.dismiss().catch(() => {});
     viewer.dialog = d;
     sendJson(viewer, { t: 'dialog', kind: d.type(), s: d.message().slice(0, 5000), v: d.defaultValue() });
   });
@@ -503,7 +505,7 @@ async function handle(v, m) {
     case 'key': return typeof m.k === 'string' && m.k.length <= 20 && (m.d ? p.keyboard.down(m.k) : p.keyboard.up(m.k));
     case 'text': return p.keyboard.insertText(String(m.s).slice(0, 4_000_000));
     // not awaited: a slow page must not hold up clicks and keys, or the next address
-    case 'go': { const u = normUrl(m.url); if (u) p.goto(u, { waitUntil: 'commit' }).catch(() => {}); return; }
+    case 'go': { const u = normUrl(m.url); if (u) { p.asked = u; p.goto(u, { waitUntil: 'commit' }).catch(() => {}); } return; }
     case 'back': return void p.goBack({ waitUntil: 'commit' }).catch(() => {});
     case 'fwd': return void p.goForward({ waitUntil: 'commit' }).catch(() => {});
     case 'reload': return void p.reload({ waitUntil: 'commit' }).catch(() => {});
@@ -563,6 +565,7 @@ async function onConnect(ws) {
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m !== 'object') return;
     if (m.t === 'ack') return v.release?.();
+    if (m.t === 'dialogs') return void (v.dialogs = true);
     if (m.t === 'dialog') return answer(v, m.ok === true, m.s); // not queued: the click that opened it is still waiting
     if (m.t === 'move' || m.t === 'wheel') { // coalesce bursts: only the latest position / the summed scroll matters
       const q = v.pend[m.t];

@@ -108,7 +108,11 @@ test('odd requests, dialogs, slow pages, tabs after a restart', { timeout: 120_0
   v.send({ t: 'go', url: at('one') }); await until(() => v.title() === 'one');
   // a slow address doesn't hold up the next one
   v.send({ t: 'go', url: at('never') }); await sleep(300); v.send({ t: 'go', url: at('two') }); await until(() => v.title() === 'two', 5000);
-  // confirm and prompt are answered by the viewer
+  // a viewer that can't show dialogs isn't left hanging: they're a no
+  v.send({ t: 'down', x: 50, y: 50 }); v.send({ t: 'up', x: 50, y: 50 }); await sleep(500); v.send({ t: 'tab', i: 0 });
+  await until(() => v.title() === 'said:falsenull', 5000); assert.ok(!v.meta.some((m) => m.t === 'dialog'));
+  // confirm and prompt are answered by a viewer that can
+  v.send({ t: 'dialogs' });
   v.send({ t: 'down', x: 50, y: 50 }); v.send({ t: 'up', x: 50, y: 50 });
   assert.equal((await until(() => v.meta.find((m) => m.kind === 'confirm'))).s, 'Sure?'); v.send({ t: 'dialog', ok: true });
   assert.equal((await until(() => v.meta.find((m) => m.kind === 'prompt'))).v, 'x'); v.send({ t: 'dialog', ok: true, s: 'Ann' });
@@ -126,6 +130,9 @@ test('odd requests, dialogs, slow pages, tabs after a restart', { timeout: 120_0
   const x = open(); await until(() => x.tabs()?.tabs.length === 2 && x.title() === 'three' && x.tabs().tabs[0].url === at('two'));
   await sleep(1300); p.kill('SIGKILL'); await sleep(500); try { execFileSync('pkill', ['-9', '-f', '--', path.join(dir, 'profile')]); } catch { /* it went down with the server */ } fs.rmSync(path.join(dir, 'profile', 'SingletonLock'), { force: true }); await start();
   const y = open(); await until(() => y.tabs()?.tabs.length === 2 && y.title() === 'three');
+  // a site that can't be reached keeps its place for the next restart
+  await until(() => y.tabs().tabs[y.tabs().active].title === 'three'); y.send({ t: 'go', url: 'http://127.0.0.1:1/down' });
+  await until(() => JSON.parse(fs.readFileSync(path.join(dir, 'tabs.json'), 'utf8')).urls.join() === [at('two'), 'http://127.0.0.1:1/down'].join());
   y.ws.close(); assert.doesNotMatch(out, /unhandled/);
 });
 

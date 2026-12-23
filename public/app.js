@@ -2,6 +2,7 @@ const $ = (id) => document.getElementById(id);
 const c = $('screen'), g = c.getContext('2d'), url = $('url'), stage = $('stage');
 const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
 const send = (o) => ws.readyState === 1 && ws.send(JSON.stringify(o));
+ws.addEventListener('open', () => send({ t: 'dialogs' })); // this viewer can answer a page's alert, confirm and prompt
 
 // frames
 let latest = 0, view = null;
