@@ -23,7 +23,7 @@ test('viewer takeover, adaptive frames, file uploads, idle restart', { timeout: 
   await new Promise((r) => site.listen(0, '127.0.0.1', r)); t.after(() => site.close());
   const page = `http://127.0.0.1:${site.address().port}/upload`;
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-e2e-')), port = 20000 + (process.pid % 20000);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-e2e-')), port = 20000 + Math.floor(Math.random() * 20000);
   let out = '';
   const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: String(port), RB_PASSWORD: 'pw-pw-pw-pw-pw-pw', RB_TOTP_SECRET: SECRET,
     RB_PROFILE: path.join(dir, 'profile'), RB_SCRIPTS: dir, STATE_DIRECTORY: dir, RB_IDLE_RESTART_MIN: '0.05' } });
@@ -79,6 +79,56 @@ test('viewer takeover, adaptive frames, file uploads, idle restart', { timeout: 
   w.ws.close();
 });
 
+test('odd requests, dialogs, slow pages, tabs after a restart', { timeout: 120_000 }, async (t) => {
+  const site = http.createServer((q, r) => { if (q.url !== '/never') r.end(`<!doctype html><title>${q.url.slice(1)}</title><style>button,textarea{position:absolute;left:0;width:300px;height:100px}textarea{top:200px}</style>
+    <button onclick="document.title='said:'+confirm('Sure?')+prompt('Name','x')">b</button><textarea oninput="document.title='len:'+value.length"></textarea>`); });
+  await new Promise((r) => site.listen(0, '127.0.0.1', r)); t.after(() => { site.closeAllConnections(); site.close(); });
+  const at = (p) => `http://127.0.0.1:${site.address().port}/${p}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-e2e-')), port = 20000 + Math.floor(Math.random() * 20000), base = `http://127.0.0.1:${port}`;
+  let out = '', p, cookie;
+  const start = async () => {
+    p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: String(port), RB_PASSWORD: 'pw-pw-pw-pw-pw-pw', RB_TOTP_SECRET: SECRET, RB_PROFILE: path.join(dir, 'profile'), RB_SCRIPTS: dir, STATE_DIRECTORY: dir } });
+    p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
+    for (let i = 0; i < 50; i++) { try { await fetch(base + '/style.css'); break; } catch { await sleep(100); } }
+  };
+  t.after(() => { p.kill(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+  await start();
+  const login = await fetch(base + '/login', { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `password=pw-pw-pw-pw-pw-pw&code=${totp(SECRET)}` });
+  cookie = login.headers.get('set-cookie').split(';')[0];
+  const raw = (path, headers = {}) => new Promise((ok) => http.request({ port, host: '127.0.0.1', path, headers: { cookie, ...headers } }, (r) => { r.resume(); ok(r.statusCode); }).on('error', () => ok(0)).end());
+  const until = async (f, ms = 15_000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) { const x = f(); if (x) return x; } assert.fail('timed out: ' + f + '\n' + out); };
+  const open = () => { const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie } }), v = { ws, meta: [], code: null, send: (o) => ws.send(JSON.stringify(o)) };
+    ws.on('message', (d, bin) => (bin ? ws.readyState === 1 && ws.send('{"t":"ack"}') : v.meta.push(JSON.parse(d)))); ws.on('close', (c) => (v.code = c)); ws.on('error', () => {});
+    v.tabs = () => v.meta.filter((m) => m.t === 'tabs').at(-1); v.title = () => { const s = v.tabs(); return s?.tabs[s.active]?.title; }; return v; };
+
+  assert.equal(await raw('//'), 400); assert.equal(await raw('/api/scripts/%zz'), 400);
+  await raw('//', { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' });
+
+  const v = open(); await until(() => v.tabs());
+  v.send({ t: 'go', url: at('one') }); await until(() => v.title() === 'one');
+  // a slow address doesn't hold up the next one
+  v.send({ t: 'go', url: at('never') }); await sleep(300); v.send({ t: 'go', url: at('two') }); await until(() => v.title() === 'two', 5000);
+  // confirm and prompt are answered by the viewer
+  v.send({ t: 'down', x: 50, y: 50 }); v.send({ t: 'up', x: 50, y: 50 });
+  assert.equal((await until(() => v.meta.find((m) => m.kind === 'confirm'))).s, 'Sure?'); v.send({ t: 'dialog', ok: true });
+  assert.equal((await until(() => v.meta.find((m) => m.kind === 'prompt'))).v, 'x'); v.send({ t: 'dialog', ok: true, s: 'Ann' });
+  await sleep(300); v.send({ t: 'tab', i: 0 }); await until(() => v.title() === 'said:trueAnn');
+  // a paste over 1 MB arrives whole; an oversized message closes that connection only
+  v.send({ t: 'down', x: 50, y: 250 }); v.send({ t: 'up', x: 50, y: 250 }); v.send({ t: 'text', s: 'a'.repeat(1_200_000) });
+  await sleep(1500); v.send({ t: 'tab', i: 0 }); await until(() => v.title() === 'len:1200000');
+  // reconnecting comes back to the tab the viewer was on
+  v.send({ t: 'newtab' }); await until(() => v.tabs().tabs.length === 2); v.send({ t: 'go', url: at('three') }); await until(() => v.title() === 'three');
+  v.ws.send('x'.repeat(17 << 20)); await until(() => v.code);
+  const w = open(); await until(() => w.title() === 'three');
+  await sleep(1300);
+  // a server restart, then a crash: the tabs and the one shown come back
+  p.kill(); await until(() => p.exitCode !== null || p.signalCode); await start();
+  const x = open(); await until(() => x.tabs()?.tabs.length === 2 && x.title() === 'three' && x.tabs().tabs[0].url === at('two'));
+  await sleep(1300); p.kill('SIGKILL'); await sleep(500); try { execFileSync('pkill', ['-9', '-f', '--', path.join(dir, 'profile')]); } catch { /* it went down with the server */ } fs.rmSync(path.join(dir, 'profile', 'SingletonLock'), { force: true }); await start();
+  const y = open(); await until(() => y.tabs()?.tabs.length === 2 && y.title() === 'three');
+  y.ws.close(); assert.doesNotMatch(out, /unhandled/);
+});
+
 test('page watches: background tab, change notice through Pyd, browser closed again after', { timeout: 120_000 }, async (t) => {
   let value = 'Price: 10';
   const site = http.createServer((q, r) => r.end(q.url === '/watched' ? `<!doctype html><title>w</title><p id=v>${value}</p><p>static</p>`
@@ -95,7 +145,7 @@ test('page watches: background tab, change notice through Pyd, browser closed ag
     notes.push({ auth: q.headers.authorization, path: q.url, ...JSON.parse(b) }); r.end('{"ok":true}'); }); });
   await new Promise((r) => pyd.listen(0, '127.0.0.1', r)); t.after(() => pyd.close());
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-e2e-')), port = 20001 + (process.pid % 20000);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-e2e-')), port = 20000 + Math.floor(Math.random() * 20000);
   let out = '';
   const p = spawn('node', ['server.js'], { env: { ...process.env, RB_LISTEN: String(port), RB_PASSWORD: 'pw-pw-pw-pw-pw-pw', RB_TOTP_SECRET: SECRET,
     RB_PROFILE: path.join(dir, 'profile'), RB_SCRIPTS: dir, STATE_DIRECTORY: dir, RB_IDLE_RESTART_MIN: '0.05',

@@ -34,6 +34,14 @@ test('normUrl allows http(s)/hosts/search and blocks other schemes', () => {
   for (const bad of ['file:///etc/passwd', 'javascript:alert(1)', 'chrome://settings', 'view-source:http://a.com', '']) assert.equal(normUrl(bad), undefined, bad);
 });
 
+test('watches: a long page names only what changed in the part that is kept', () => {
+  const lines = (n) => Array.from({ length: n }, (_, i) => `line number ${i}`), w = { name: 'w', url: 'https://a.b/' };
+  assert.equal(watch.record(w, lines(3000).join('\n'), '', 1), null);
+  assert.equal(watch.record(w, lines(3000).join('\n'), '', 2), null);
+  assert.match(watch.record(w, ['new', ...lines(3000)].join('\n'), '', 3).body, /^new\nhttps/);
+  assert.match(watch.record(w, ['new', ...lines(3000), 'end'].join('\n'), '', 4).body, /^Changed\nhttps/);
+});
+
 test('auth gates everything that matters', async (t) => {
   const sock = path.join(os.tmpdir(), `rb-test-${process.pid}.sock`);
   // a stand-in app behind /apps/: echoes what it receives, sets a cookie, and echoes on a WebSocket
