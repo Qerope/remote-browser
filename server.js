@@ -501,11 +501,12 @@ async function handle(v, m) {
     case 'up': await p.mouse.move(x, y); return p.mouse.up({ button: btn, clickCount: num(m.c, 1, 3) });
     case 'wheel': return p.mouse.wheel(num(m.dx, -5000, 5000), num(m.dy, -5000, 5000));
     case 'key': return typeof m.k === 'string' && m.k.length <= 20 && (m.d ? p.keyboard.down(m.k) : p.keyboard.up(m.k));
-    case 'text': return p.keyboard.insertText(String(m.s).slice(0, 100_000));
-    case 'go': { const u = normUrl(m.url); return u && p.goto(u, { waitUntil: 'commit' }); }
-    case 'back': return p.goBack();
-    case 'fwd': return p.goForward();
-    case 'reload': return p.reload();
+    case 'text': return p.keyboard.insertText(String(m.s).slice(0, 4_000_000));
+    // not awaited: a slow page must not hold up clicks and keys, or the next address
+    case 'go': { const u = normUrl(m.url); if (u) p.goto(u, { waitUntil: 'commit' }).catch(() => {}); return; }
+    case 'back': return void p.goBack({ waitUntil: 'commit' }).catch(() => {});
+    case 'fwd': return void p.goForward({ waitUntil: 'commit' }).catch(() => {});
+    case 'reload': return void p.reload({ waitUntil: 'commit' }).catch(() => {});
     case 'copy': { const s = await copySelection(p); if (s) sendJson(v, { t: 'clip', s: s.slice(0, 100_000) }); return; }
   }
 }
