@@ -146,9 +146,15 @@ function upHeaders(req, u) {
 }
 const cookiePath = (c, slug) => /;\s*path=/i.test(c) ? c.replace(/;\s*path=[^;]*/i, `; Path=/apps/${slug}/`) : `${c}; Path=/apps/${slug}/`;
 
-const server = http.createServer(async (req, res) => {
+const pathOf = (u) => { try { return new URL(u, 'http://x').pathname; } catch { return ''; } }; // "//" is no URL
+const server = http.createServer((req, res) => respond(req, res).catch((e) => { // also a client that hung up mid-request
+  if (!req.destroyed) console.error('request failed:', e.message);
+  if (res.headersSent) res.destroy(); else { res.writeHead(500, HEAD); res.end('failed'); }
+}));
+async function respond(req, res) {
   const send = (code, body, type = 'text/html; charset=utf-8', extra = {}) => { res.writeHead(code, { ...HEAD, 'content-type': type, ...extra }); res.end(body); };
-  const url = new URL(req.url, 'http://x').pathname;
+  const url = pathOf(req.url);
+  if (!url) return send(400, 'bad request', 'text/plain');
   if (req.method === 'POST' && url === '/login') {
     if (PYD_ONLY) return send(404, 'not found', 'text/plain');
     let body = '';
@@ -176,9 +182,9 @@ const server = http.createServer(async (req, res) => {
     const up = (secure ? https : http).request({ host: u.hostname, port: u.port || (secure ? 443 : 80), method: req.method, path: app.base + app.rest, headers: upHeaders(req, u), rejectUnauthorized: false }, (r) => {
       const h = { ...r.headers, 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY' };
       if (h['set-cookie']) h['set-cookie'] = h['set-cookie'].map((c) => cookiePath(c, app.slug));
-      res.writeHead(r.statusCode, h); r.pipe(res);
+      res.writeHead(r.statusCode, h); r.pipe(res); r.on('aborted', () => res.destroy());
     });
-    up.on('error', () => send(502, `${app.name} is not reachable`, 'text/plain'));
+    up.on('error', () => res.headersSent ? res.destroy() : send(502, `${app.name} is not reachable`, 'text/plain'));
     return req.pipe(up);
   }
   if (url === '/api/upload') { // a file for the page's open file picker (sent in the request body, one file each)
@@ -192,7 +198,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.startsWith('/api/scripts')) {
     if (!authed(req)) return send(401, 'unauthorized', 'text/plain');
-    const name = decodeURIComponent(url.slice(13));
+    const name = (() => { try { return decodeURIComponent(url.slice(13)); } catch { return '%'; } })();
     if (req.method === 'GET' && !name) return send(200, JSON.stringify(listScripts()), 'application/json');
     if (!/^\w[\w .-]{0,58}\.user\.js$/.test(name)) return send(400, 'bad name', 'text/plain');
     const file = path.join(SCRIPTS, name);
@@ -255,7 +261,7 @@ const server = http.createServer(async (req, res) => {
   if (f[2] && !authed(req)) return send(401, 'unauthorized', 'text/plain');
   if (f[1] === 'font/woff2') return send(200, pub(f[0]), f[1], { 'cache-control': 'public, max-age=604800' });
   send(200, pub(f[0]), f[1] + '; charset=utf-8');
-});
+}
 
 // ---- browser: one persistent profile, one viewer at a time ----
 let ctxP, viewer = null;
@@ -480,10 +486,11 @@ async function handle(v, m) {
 
 // "Origin: null" (sandboxed frames, file: pages) is no URL: new URL() threw and took the server down
 const sameOrigin = (o, host) => { if (!o) return true; try { return new URL(o).host === host; } catch { return false; } };
-const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20, perMessageDeflate: false });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 16 << 20, perMessageDeflate: false });
 server.on('upgrade', (req, sock, head) => {
   const o = req.headers.origin;
-  const p = new URL(req.url, 'http://x').pathname;
+  const p = pathOf(req.url);
+  sock.on('error', () => sock.destroy());
   if (p.startsWith('/apps/')) { // raw byte pipe to the app's own WebSocket, after this login and an Origin check
     const app = appFor(req.url);
     if (!app?.rest || !authed(req) || !sameOrigin(o, req.headers.host)) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
@@ -500,7 +507,10 @@ server.on('upgrade', (req, sock, head) => {
   }
   if (!(p === '/ws' || (p === '/vnc' && VNC)) || !authed(req) || !sameOrigin(o, req.headers.host)) { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return sock.destroy(); }
   const target = VNCS[+(new URL(req.url, 'http://x').searchParams.get('m') || 0)] ?? VNCS[0];
-  wss.handleUpgrade(req, sock, head, p === '/vnc' ? (ws) => onVnc(ws, target) : onConnect);
+  wss.handleUpgrade(req, sock, head, (ws) => {
+    ws.on('error', (e) => console.error('viewer connection:', e.message)); // too big a message, a broken frame: it closes by itself
+    p === '/vnc' ? onVnc(ws, target) : onConnect(ws);
+  });
 });
 // Raw RFB bytes between the browser (noVNC) and the VNC server, no inspection.
 function onVnc(ws, { host, port }) {
@@ -520,6 +530,7 @@ async function onConnect(ws) {
   ws.on('close', () => { detach(v); if (viewer === v) { viewer = null; idleRestart(); ctxP?.then(exportCookies, () => {}); } });
   ws.on('message', (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
+    if (!m || typeof m !== 'object') return;
     if (m.t === 'ack') return v.release?.();
     if (m.t === 'move' || m.t === 'wheel') { // coalesce bursts: only the latest position / the summed scroll matters
       const q = v.pend[m.t];
@@ -579,4 +590,5 @@ setInterval(() => { const now = Date.now(); for (const w of watches) if (watch.d
 
 if (isNaN(LISTEN)) { fs.rmSync(LISTEN, { force: true }); server.listen(LISTEN, () => fs.chmodSync(LISTEN, 0o660)); }
 else server.listen(+LISTEN, '127.0.0.1');
-for (const s of ['SIGINT', 'SIGTERM']) process.on(s, async () => { const c = await ctxP?.catch(() => null); await exportCookies(c); await c?.close().catch(() => {}); process.exit(0); });
+process.on('unhandledRejection', (e) => console.error('unhandled:', e?.stack || e)); // one failed page call isn't worth everyone's tabs
+for (const s of ['SIGINT', 'SIGTERM']) process.on(s, async () => { const c = await ctxP?.catch(() => null); quitting = true; if (c) saveTabs(c); clearTimeout(tabsT); await exportCookies(c); await c?.close().catch(() => {}); process.exit(0); });
