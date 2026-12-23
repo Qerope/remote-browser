@@ -67,8 +67,17 @@ export async function read(page, w) {
 }
 
 export async function notify(pydUrl, token, note) {
-  if (!pydUrl || !token || !note) return;
-  const r = await fetch(`${pydUrl}/v1/notify`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+  if (!pydUrl || !token) return;
+  const r = await fetch(`${pydUrl}/v1/notify`, { method: 'POST', signal: AbortSignal.timeout(15_000), headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ title: note.title.slice(0, 200), body: note.body?.slice(0, 2000) }) });
-  if (!r.ok) throw new Error(`Pyd notify: HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(`Pyd notify: HTTP ${r.status}`), { refused: r.status < 500 && r.status !== 429 });
+}
+
+// Sends the watch's waiting notices in order. While Pyd is down they stay for the next minute; one it refuses is dropped,
+// because repeating a bad token would lock this server's address out of Pyd.
+export async function deliver(w, send, saved) {
+  while (w.unsent?.length) {
+    try { await send(w.unsent[0]); } catch (e) { console.error('watch notify:', e.message); if (!e.refused) return; }
+    w.unsent.shift(); saved();
+  }
 }

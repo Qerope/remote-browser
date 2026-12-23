@@ -156,7 +156,7 @@ test('Pyd sign-in and sessions that survive a restart', async (t) => {
   assert.equal(await new Promise((r) => bad.once('exit', r)), 1, 'refuses to start with no way to sign in');
 });
 
-test('page watches: validation, change detection, failure notice, summary', () => {
+test('page watches: validation, change detection, failure notice, summary', async () => {
   assert.equal(typeof watch.validate({ url: 'file:///etc/passwd', minutes: 60 }), 'string');
   assert.equal(typeof watch.validate({ url: 'https://a.com', minutes: 1 }), 'string');
   assert.equal(typeof watch.validate({ url: 'not a url', minutes: 60 }), 'string');
@@ -175,6 +175,12 @@ test('page watches: validation, change detection, failure notice, summary', () =
   assert.equal(watch.record(w, null, 'timeout', 6).title, 'shop.example: the watch keeps failing');
   assert.equal(watch.record(w, null, 'timeout', 7), null, 'said once');
   assert.equal(watch.record(w, 'Price: 8', '', 8), null, 'recovering with the same text is no change'); assert.equal(w.fails, 0);
+  // Pyd down: notices wait and go out in order; one it refuses is dropped
+  const sent = []; let err = new Error('down'); w.unsent = ['a', 'b'];
+  const send = async (n) => { if (err) throw err; sent.push(n); };
+  await watch.deliver(w, send, () => {}); assert.deepEqual(w.unsent, ['a', 'b']);
+  err = null; await watch.deliver(w, send, () => {}); assert.deepEqual([sent, w.unsent], [['a', 'b'], []]);
+  err = Object.assign(new Error('HTTP 401'), { refused: true }); w.unsent = ['c']; await watch.deliver(w, send, () => {}); assert.deepEqual(w.unsent, []);
   assert.equal(watch.summary('a\nb', 'a'), '1 line removed');
   assert.equal(watch.summary('a', 'a\n1\n2\n3\n4\n5'), '1\n2\n3\n… 2 more');
   const f = path.join(os.tmpdir(), `rb-watches-${process.pid}.json`);

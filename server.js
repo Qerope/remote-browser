@@ -226,7 +226,7 @@ async function respond(req, res) {
     if (!authed(req) && !(await bearerOk(req))) return send(401, 'unauthorized', 'text/plain');
     const [, id, action] = /^\/api\/watches\/?([a-z0-9]{0,20})\/?(check)?$/.exec(url) || [];
     if (id === undefined) return send(404, 'not found', 'text/plain');
-    if (req.method === 'GET' && !id) return send(200, JSON.stringify(watches.map(({ text, hash, ...w }) => ({ ...w, preview: (text || '').slice(0, 400) }))), 'application/json');
+    if (req.method === 'GET' && !id) return send(200, JSON.stringify(watches.map(({ text, hash, unsent, ...w }) => ({ ...w, preview: (text || '').slice(0, 400) }))), 'application/json');
     if (!id || req.headers['x-rb'] !== '1') return send(400, 'bad request', 'text/plain');
     const i = watches.findIndex((w) => w.id === id);
     if (req.method === 'PUT') {
@@ -615,18 +615,21 @@ async function inBackground(fn) {
     }
   }
 }
+const saveWatches = () => { try { watch.save(WATCHES, watches); } catch (e) { console.error('watches not saved:', e.message); } };
+const deliver = (w) => watch.deliver(w, (note) => watch.notify(PYD_URL, NOTIFY_TOKEN, note), saveWatches);
 async function runWatch(w) {
   if (!watches.includes(w)) return { error: 'deleted' };
   let text = null, error = '';
   try { text = await inBackground((p) => watch.read(p, w)); } catch (e) { error = e.message.split('\n')[0]; }
   if (!watches.includes(w)) return { error: 'changed meanwhile' };
   const note = watch.record(w, text, error, Date.now());
-  try { watch.save(WATCHES, watches); } catch (e) { console.error('watches not saved:', e.message); }
-  await watch.notify(PYD_URL, NOTIFY_TOKEN, note).catch((e) => console.error('watch notify:', e.message));
+  if (note) w.unsent = [...(w.unsent ?? []), note].slice(-10);
+  saveWatches();
+  await deliver(w);
   return { ok: !error, error, changed: !!note && text !== null };
 }
 const queued = new Set();
-setInterval(() => { const now = Date.now(); for (const w of watches) if (watch.due(w, now) && !queued.has(w)) { queued.add(w); runSoon(w).finally(() => queued.delete(w)); } }, 60_000).unref();
+setInterval(() => { const now = Date.now(); for (const w of watches) if ((watch.due(w, now) || w.unsent?.length) && !queued.has(w)) { queued.add(w); (watch.due(w, now) ? runSoon(w) : inQueue(() => deliver(w))).finally(() => queued.delete(w)); } }, 60_000).unref();
 
 if (isNaN(LISTEN)) { fs.rmSync(LISTEN, { force: true }); server.listen(LISTEN, () => fs.chmodSync(LISTEN, 0o660)); }
 else server.listen(+LISTEN, '127.0.0.1');

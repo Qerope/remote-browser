@@ -143,12 +143,13 @@ test('page watches: background tab, change notice through Pyd, browser closed ag
   await new Promise((r) => site.listen(0, '127.0.0.1', r)); t.after(() => site.close());
   const sitebase = `http://127.0.0.1:${site.address().port}`;
   const notes = [];
-  let meCalls = 0;
+  let meCalls = 0, down = false;
   const pyd = http.createServer((q, r) => { let b = ''; q.on('data', (c) => (b += c)).on('end', () => {
     if (q.url === '/v1/me') { // Qued token q…, Lyd token l…, anything else unknown
       meCalls++; const kind = { q: 'qued', l: 'lyd' }[q.headers.authorization?.[7]];
       r.writeHead(kind ? 200 : 401); return r.end(JSON.stringify(kind ? { device: { kind } } : {}));
     }
+    if (down) { r.writeHead(502); return r.end(); }
     notes.push({ auth: q.headers.authorization, path: q.url, ...JSON.parse(b) }); r.end('{"ok":true}'); }); });
   await new Promise((r) => pyd.listen(0, '127.0.0.1', r)); t.after(() => pyd.close());
 
@@ -184,6 +185,10 @@ test('page watches: background tab, change notice through Pyd, browser closed ag
   assert.deepEqual(await check(), { ok: true, error: '', changed: true });
   assert.equal(notes.length, 1);
   assert.deepEqual(notes[0], { auth: 'Bearer notify-token', path: '/v1/notify', title: 'Shop changed', body: `Price: 8\n${sitebase}/watched` });
+  // a change while Pyd is down is told once it's back
+  down = true; value = 'Price: 7'; assert.equal((await check()).changed, true); assert.equal(notes.length, 1);
+  down = false; assert.equal((await check()).changed, false); assert.equal(notes[1].body, `Price: 7\n${sitebase}/watched`); assert.equal(notes.length, 2);
+  value = 'Price: 8'; await check(); assert.equal(notes.length, 3);
   const [w] = await (await fetch(base + '/api/watches', { headers: { cookie } })).json();
   assert.equal(w.preview, 'Price: 8'); assert.ok(!('text' in w) && !('hash' in w) && w.checked > 0);
 
